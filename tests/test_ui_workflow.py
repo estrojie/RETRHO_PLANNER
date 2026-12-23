@@ -1,16 +1,20 @@
 """Offline Qt workflow checks at the same API/worker boundary as the desktop."""
 import os
 import time
+import threading
+import ephemeris
 from unittest import TestCase
 from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+import pandas as pd
+import numpy as np
 from PySide6.QtTest import QTest
 from planner_ui.window import MainWindow
 from planner_ui.workers import PlanRow
 from planner_ui.common import apply_app_style
-from ephemeris_dialog import EphemerisDialog
 import planner_core as core
 
 
@@ -23,6 +27,8 @@ class UIWorkflowTests(TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, {"RHO_PLANNER_SELF_TEST": "1"})
         self.env.start()
+        self.finder_mock = patch.object(core, "fetch_finder_raw", return_value=(None, None, ""))
+        self.finder_mock.start()
         self.window = MainWindow()
         self.window.show()
         self.app.processEvents()
@@ -30,6 +36,8 @@ class UIWorkflowTests(TestCase):
     def tearDown(self):
         self.window.close()
         self.app.processEvents()
+        self.wait_for(lambda: not self.window._finder_workers and self.window._ephemeris_dialog._finder_worker is None)
+        self.finder_mock.stop()
         self.env.stop()
 
     def wait_for(self, condition, timeout=8):
@@ -74,23 +82,165 @@ class UIWorkflowTests(TestCase):
         self.assertFalse(w._raw_finder)
         self.assertFalse(w.btn_copy_fov1.isEnabled())
 
-    def test_workspace_and_compact_ephemeris(self):
+    def test_workspace_resizes_without_replacing_panels(self):
         w = self.window
-        w.resize(760, 600)
-        self.app.processEvents()
-        for i in range(w.workspace.count()):
-            w.workspace.setCurrentIndex(i)
-            self.app.processEvents()
-            self.assertGreater(w.workspace.currentWidget().height(), 200)
-        dlg = EphemerisDialog(w, site=core.get_site_config(), planning_date=core.get_planning_date(),
-                              min_alt_deg=26, max_alt_deg=62)
-        dlg.resize(760, 580)
-        dlg.show()
-        self.app.processEvents()
-        self.assertTrue(dlg._compact)
-        self.assertEqual(dlg._compact_tabs.count(), 4)
-        dlg.resize(1400, 850)
-        self.app.processEvents()
-        self.assertFalse(dlg._compact)
-        self.assertEqual(dlg._workspace_grid.count(), 4)
-        dlg.close()
+        eph, etc = w._ephemeris_dialog, w._exposure_dialog
+        self.assertEqual(w.workspace.count(), 4)
+        self.assertFalse(eph.isWindow())
+        self.assertFalse(etc.isWindow())
+        originals = [w.workspace.widget(i) for i in range(4)]
+        for width, height, orientation in ((760, 600, Qt.Vertical), (1440, 940, Qt.Horizontal), (800, 620, Qt.Vertical)):
+            w.resize(width, height)
+            for i in range(w.workspace.count()):
+                w.workspace.setCurrentIndex(i)
+                QTest.qWait(40)
+                self.assertIs(w.workspace.currentWidget(), originals[i])
+                self.assertGreater(w.workspace.currentWidget().height(), 200)
+            self.assertEqual(w.planner_page.splitter.orientation(), orientation)
+            self.assertEqual(eph._workspace.splitter.orientation(), orientation)
+            self.assertEqual(etc.etc_workspace.splitter.orientation(), orientation)
+        w.workspace.setCurrentIndex(0)
+        self.assertEqual(w._finder_splitter.count(), 2)
+
+    def test_finder_navigation_updates_table_and_both_charts(self):
+        w = self.window
+        w.plan = [PlanRow("A", "12:00:00", "+20:00:00", vmag="8"),
+                  PlanRow("B", "13:00:00", "+21:00:00", vmag="9")]
+        for row in w.plan:
+            w._append_table_row(row)
+        w._update_target_count()
+        with patch.object(core, "fetch_finder_raw", return_value=(np.ones((4, 4)), object(), "Mock DSS")), \
+             patch.object(core, "render_finder_figure_from_data", side_effect=lambda *args, **kwargs: core.placeholder_figure(str(args[1]))):
+            w.tbl.selectRow(0)
+            self.wait_for(lambda: w.btn_copy_fov1.isEnabled() and w.btn_copy_fov2.isEnabled())
+            self.assertEqual(w.finder_target.currentIndex(), 0)
+            w.btn_next_target.click()
+            self.assertEqual(w.tbl.currentRow(), 1)
+            self.assertFalse(w.btn_copy_fov1.isEnabled())
+            self.wait_for(lambda: w.btn_copy_fov1.isEnabled() and w.btn_copy_fov2.isEnabled())
+            self.assertAlmostEqual(w._raw_finder[1][2].ra.deg, 195)
+            self.assertAlmostEqual(w._raw_finder[2][2].ra.deg, 195)
+            w.btn_previous_target.click()
+            self.assertEqual(w.tbl.currentRow(), 0)
+        w._finder_select_debounce.stop()
+
+    def test_etc_switch_target_invalidates_results(self):
+        w = self.window
+        w.plan = [PlanRow("A", "12:00:00", "+20:00:00", vmag="8"),
+                  PlanRow("B", "13:00:00", "+21:00:00", vmag="N/A")]
+        for row in w.plan:
+            w._append_table_row(row)
+        w._update_target_count()
+        w.tbl.selectRow(0)
+        w.btn_use_etc.click()
+        etc = w._exposure_dialog
+        self.assertEqual(w.workspace.currentIndex(), 2)
+        self.assertEqual(etc.etc_target_name.text(), "A")
+        self.assertEqual(etc.etc_ref_mag.value(), 8)
+        etc.calculate()
+        self.assertGreater(etc.etc_table.rowCount(), 0)
+        etc.etc_target_selector.setCurrentIndex(2)
+        self.assertEqual(etc.etc_target_name.text(), "B")
+        self.assertFalse(etc.etc_btn_copy.isEnabled())
+        self.assertEqual(etc.etc_table.rowCount(), 0)
+        self.assertFalse(etc._magnitude_is_user_valid)
+        w._finder_select_debounce.stop()
+
+    def test_epoch_selection_and_session_change_invalidate_finder(self):
+        w = self.window
+        w.workspace.setCurrentIndex(1)
+        eph = w._ephemeris_dialog
+        frame = pd.DataFrame({
+            "time_local": pd.date_range("2026-12-22 20:00", periods=2, freq="5min", tz="US/Eastern"),
+            "target": ["Eros", "Eros"], "ra_deg": [12., 13.], "dec_deg": [20., 21.],
+            "ra_hms": ["00:48:00", "00:52:00"], "dec_dms": ["+20:00:00", "+21:00:00"],
+            "alt_deg": [30., 40.]
+        })
+        with patch.object(core, "fetch_finder_raw", return_value=(np.ones((4, 4)), object(), "Mock DSS")), \
+             patch.object(core, "render_finder_figure_from_data", side_effect=lambda *args, **kwargs: core.placeholder_figure(str(args[1]))):
+            eph._query_finished(frame)
+            self.assertEqual(eph.table.currentRow(), 1)
+            self.wait_for(lambda: eph.copy_finder_btn.isEnabled())
+            eph.table.setCurrentCell(0, 0)
+            eph.table.selectRow(0)
+            self.assertFalse(eph.copy_finder_btn.isEnabled())
+            self.wait_for(lambda: eph.copy_finder_btn.isEnabled())
+            self.assertIn("20:00", eph.finder_epoch_label.text())
+            self.assertEqual(sum(line.get_gid() == "selected-epoch" for line in eph.canvas.figure.axes[0].lines), 1)
+            # A changed session must discard all data, not relabel an old result.
+            w.date_edit.setDate(w.date_edit.date().addDays(1))
+            with patch.object(w, "refresh_sky"):
+                w.apply_date_location()
+            self.assertEqual(eph.table.rowCount(), 0)
+            self.assertIsNone(eph._result)
+            self.assertFalse(eph.copy_finder_btn.isEnabled())
+            self.assertIn(eph.planning_date.isoformat(), w.lbl_session.text())
+
+    def test_unresolved_target_does_not_start_finder(self):
+        w = self.window
+        w.plan = [PlanRow("Unresolved", "", "")]
+        w._append_table_row(w.plan[0])
+        w.tbl.selectRow(0)
+        QTest.qWait(500)
+        self.assertFalse(w._finder_workers)
+        self.assertFalse(w.btn_copy_fov1.isEnabled())
+
+    def test_session_change_during_horizons_query_discards_late_response(self):
+        w = self.window
+        w.workspace.setCurrentIndex(1)
+        eph = w._ephemeris_dialog
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_query(_request):
+            entered.set()
+            release.wait(3)
+            return pd.DataFrame({"target": ["Old session"]})
+
+        with patch.object(ephemeris, "query_horizons_ephemeris", side_effect=slow_query):
+            eph.target_edit.setText("Eros")
+            eph.generate()
+            try:
+                self.wait_for(entered.is_set)
+                w.date_edit.setDate(w.date_edit.date().addDays(1))
+                with patch.object(w, "refresh_sky"):
+                    w.apply_date_location()
+                self.assertEqual(eph.table.rowCount(), 0)
+            finally:
+                release.set()
+            self.wait_for(lambda: eph._worker is None)
+            self.assertIsNone(eph._result)
+            self.assertTrue(eph.generate_btn.isEnabled())
+            self.assertFalse(eph.export_btn.isEnabled())
+
+    def test_rapid_finder_selection_queues_latest_target(self):
+        w = self.window
+        w.plan = [PlanRow("A", "12:00:00", "+20:00:00"),
+                  PlanRow("B", "13:00:00", "+21:00:00"),
+                  PlanRow("C", "14:00:00", "+22:00:00")]
+        for row in w.plan:
+            w._append_table_row(row)
+        w._update_target_count()
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed_finder(coord, *_args, **_kwargs):
+            if coord.ra.deg < 181:
+                entered.set()
+                release.wait(3)
+            return np.ones((4, 4)), object(), "Mock DSS"
+
+        with patch.object(core, "fetch_finder_raw", side_effect=delayed_finder), \
+             patch.object(core, "render_finder_figure_from_data", side_effect=lambda *a, **k: core.placeholder_figure(str(a[1]))):
+            w.tbl.selectRow(0)
+            try:
+                self.wait_for(entered.is_set)
+                w.btn_next_target.click()
+                w.btn_next_target.click()
+                self.assertEqual(w.tbl.currentRow(), 2)
+                QTest.qWait(500)
+                self.assertTrue(w._finder_pending)
+                self.assertFalse(w.btn_copy_fov1.isEnabled())
+            finally:
+                release.set()
+            self.wait_for(lambda: w.btn_copy_fov1.isEnabled() and w.btn_copy_fov2.isEnabled())
+            self.assertAlmostEqual(w._raw_finder[1][2].ra.deg, 210)
+            self.assertAlmostEqual(w._raw_finder[2][2].ra.deg, 210)

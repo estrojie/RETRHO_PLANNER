@@ -2,11 +2,12 @@
 from __future__ import annotations
 import os
 from typing   import List
-from datetime import date
+from datetime import date, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import matplotlib.dates as mdates
 
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg as FigureCanvas,
@@ -34,7 +35,7 @@ from rho_version import APP_VERSION
 
 from ephemeris_dialog import EphemerisDialog
 from planner_ui.common import (fit_window_to_screen, configure_interactive_widgets,
-    style_toolbar_button, style_primary_button, std_icon, copy_figure_to_clipboard, defer_close)
+    style_toolbar_button, style_primary_button, std_icon, copy_figure_to_clipboard, defer_close, AdaptiveWorkspace)
 from planner_ui.workers import (PlanRow, PlanWorker, FinderWorker, SkyConditionsWorker,
     UpdateCheckWorker, UpdateDownloadWorker)
 from planner_ui.inspectors import AltitudeInspectorDialog, FinderInspectorDialog
@@ -106,21 +107,42 @@ class MainWindow(QMainWindow):
         title.setStyleSheet("font-size: 21px; font-weight: 650; color:#f3f5f7;")
         header.addWidget(title)
         header.addStretch(1)
-        header.addWidget(self.btn_ephemeris)
-        header.addWidget(self.btn_exposure)
         layout.addLayout(header)
 
+        strip = QWidget()
+        strip.setObjectName("sessionStrip")
+        strip_l = QHBoxLayout(strip)
+        strip_l.setContentsMargins(12, 7, 12, 7)
         self.lbl_session = QLabel("")
         self.lbl_session.setWordWrap(True)
-        self.lbl_session.setToolTip("Applied session; edits in Session and sky take effect after Apply session settings.")
-        self.lbl_session.setStyleSheet("color:#b6c9dd; padding: 4px 0;")
-        layout.addWidget(self.lbl_session)
+        self.lbl_session.setToolTip("Applied session. Cloud cover is current, not a forecast for the planning date.")
+        strip_l.addWidget(self.lbl_session, 1)
+        edit_session = QPushButton("Edit session")
+        edit_session.clicked.connect(lambda: self.workspace.setCurrentIndex(3))
+        strip_l.addWidget(edit_session)
+        layout.addWidget(strip)
+
+        left = QSplitter(Qt.Vertical)
+        left.setChildrenCollapsible(False)
+        left.addWidget(targets)
+        left.addWidget(altitude)
+        left.setStretchFactor(0, 3)
+        left.setStretchFactor(1, 2)
+        left.setSizes([390, 280])
+        self.planner_page = AdaptiveWorkspace(left, finders, threshold=1180,
+                                               wide_height=730, compact_height=1400)
+        self.planner_page.splitter.splitterMoved.connect(lambda *_: self._reflow_finders())
         self.workspace = QTabWidget()
         self.workspace.setDocumentMode(True)
-        self.workspace.addTab(targets, "Targets")
-        self.workspace.addTab(altitude, "Altitude")
-        self.workspace.addTab(finders, "Finder charts")
-        self.workspace.addTab(session, "Session and sky")
+        self.workspace.addTab(self.planner_page, "Observation planner")
+        self._ephemeris_dialog = EphemerisDialog(
+            self, embedded=True, site=core.get_site_config(),
+            planning_date=core.get_planning_date(),
+            min_alt_deg=self._applied_min_alt, max_alt_deg=self._applied_max_alt)
+        self._exposure_dialog = ExposureCalculatorDialog(self, embedded=True)
+        self.workspace.addTab(self._ephemeris_dialog, "Ephemeris")
+        self.workspace.addTab(self._exposure_dialog, "Exposure calculator")
+        self.workspace.addTab(session, "Session && sky")
         self.workspace.currentChanged.connect(self._on_workspace_changed)
         layout.addWidget(self.workspace, 1)
 
@@ -130,6 +152,7 @@ class MainWindow(QMainWindow):
 
         self._bind_altitude_click()
         self._bind_finder_clicks()
+        self._reflow_finders()
 
         # Apply local defaults immediately. Packaged CI self-tests must remain
         # strictly offline/background-free; otherwise their repeated
@@ -430,7 +453,8 @@ class MainWindow(QMainWindow):
             self.resize(min(self.width(), geom.width()-24), min(self.height(), geom.height()-40))
             if not geom.contains(self.frameGeometry().topLeft()):
                 self.move(geom.topLeft())
-        self._finder_splitter.setSizes([290, 840])
+        self.planner_page.reflow()
+        self._reflow_finders()
 
         try:
             self.in_fov1.setValue(int(settings.value("finder/fov1_w", self._default_fov1)))
@@ -546,9 +570,9 @@ class MainWindow(QMainWindow):
         btn_refresh.clicked.connect(self.refresh_sky)
 
         settings_box  = QGroupBox("Finder setup")
-        settings_form = QFormLayout(settings_box)
-        settings_form.setContentsMargins(10, 8, 10, 8)
-        settings_form.setVerticalSpacing(8)
+        settings_form = QGridLayout(settings_box)
+        settings_form.setContentsMargins(8, 8, 8, 8)
+        settings_form.setSpacing(6)
 
         self.in_min_alt = QSpinBox();   self.in_min_alt.setRange(0, 90);   self.in_min_alt.setValue(int(core.DEFAULT_MIN_ALT_DEG))
         self.in_max_alt = QSpinBox();   self.in_max_alt.setRange(0, 90);   self.in_max_alt.setValue(int(core.DEFAULT_MAX_ALT_DEG))
@@ -603,35 +627,25 @@ class MainWindow(QMainWindow):
 
         plan_form.insertRow(5, "Min altitude (°):", self.in_min_alt)
         plan_form.insertRow(6, "Max altitude (°):", self.in_max_alt)
-        settings_form.addRow("Finder FOV1 (W × H):",   fov1_pair)
-        settings_form.addRow("Finder FOV2 (W × H):",   fov2_pair)
-        settings_form.addRow("Finder roll:",           self.in_roll)
-        settings_form.addRow("Finder source:",         self.in_survey)
-        settings_form.addRow("Flip finder:",            flip_row)
-        self.btn_update_finders = QPushButton("Update Finder Charts")
+        settings_form.addWidget(QLabel("FOV 1"), 0, 0)
+        settings_form.addWidget(fov1_pair, 0, 1)
+        settings_form.addWidget(QLabel("FOV 2"), 1, 0)
+        settings_form.addWidget(fov2_pair, 1, 1)
+        settings_form.addWidget(QLabel("Survey"), 0, 2)
+        settings_form.addWidget(self.in_survey, 0, 3)
+        settings_form.addWidget(QLabel("Roll"), 1, 2)
+        settings_form.addWidget(self.in_roll, 1, 3)
+        settings_form.addWidget(flip_row, 2, 0, 1, 2)
+        self.btn_update_finders = QPushButton("Refresh charts")
         self.btn_update_finders.setIcon(std_icon(self, "SP_BrowserReload"))
         self.btn_update_finders.clicked.connect(self.refresh_finders_for_selected)
-        style_toolbar_button(self.btn_update_finders)
-        settings_form.addRow(self.btn_update_finders)
+        settings_form.addWidget(self.btn_update_finders, 2, 2, 1, 2)
 
         left_l.addWidget(plan_box)
         left_l.addWidget(sky_box)
         left_l.addWidget(btn_refresh)
         self.finder_settings = settings_box
 
-        self.btn_ephemeris = QPushButton("Ephemeris")
-        self.btn_ephemeris.setToolTip(
-            "Generate a topocentric JPL Horizons ephemeris for Solar System targets."
-        )
-        self.btn_ephemeris.clicked.connect(self.open_ephemeris_generator)
-        style_primary_button(self.btn_ephemeris)
-
-        self.btn_exposure = QPushButton("Exposure calculator")
-        self.btn_exposure.setToolTip(
-            "Estimate exposure times and saturation-safe subexposures for all RHO filters."
-        )
-        self.btn_exposure.clicked.connect(self.open_exposure_calculator)
-        style_primary_button(self.btn_exposure)
         left_l.addStretch(1)
 
         scroll = QScrollArea()
@@ -670,6 +684,7 @@ class MainWindow(QMainWindow):
         self.tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.tbl.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.tbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.tbl.setMinimumHeight(125)
         self.tbl.setWordWrap(False)
         try: self.tbl.setTextElideMode(Qt.ElideRight)
         except Exception: pass
@@ -685,15 +700,15 @@ class MainWindow(QMainWindow):
         btn_bar_l.setContentsMargins(0, 0, 0, 0)
         btn_bar_l.setSpacing(10)
 
-        self.btn_plan = QPushButton("Plan Observations")
+        self.btn_plan = QPushButton("Plan observations")
         self.btn_plan.setIcon(std_icon(self, "SP_MediaPlay"))
         self.btn_plan.clicked.connect(self.plan_observations)
         style_primary_button(self.btn_plan)
 
-        self.btn_remove = QPushButton("Remove Selected")
+        self.btn_remove = QPushButton("Remove selected")
         self.btn_remove.clicked.connect(self.remove_selected)
 
-        self.btn_clear = QPushButton("Clear Plan")
+        self.btn_clear = QPushButton("Clear")
         self.btn_clear.clicked.connect(self.clear_plan)
 
         btn_bar_l.addWidget(self.btn_plan)
@@ -709,9 +724,10 @@ class MainWindow(QMainWindow):
         self.lbl_targets = QLabel("0 targets · Enter names or coordinates, or import a target list.")
         self.lbl_targets.setWordWrap(True)
         center_l.addWidget(self.lbl_targets)
-        center_l.addWidget(self.tbl, 1)
-        center_l.addWidget(self.lbl_plan_progress)
         center_l.addWidget(btn_bar)
+        center_l.addWidget(self.tbl, 1)
+        self.lbl_plan_progress.setVisible(False)
+        center_l.addWidget(self.lbl_plan_progress)
         return center
 
     def _build_right_panel(self) -> QWidget:
@@ -725,9 +741,9 @@ class MainWindow(QMainWindow):
 
         card_css = """
         QWidget#plotCard {
-            border:1px solid #343a46;
+            border:1px solid #303d4b;
             border-radius:10px;
-            background-color:rgba(21,23,28,0.45);
+            background-color:#18212d;
         }
         QLabel#plotCardTitle {
             border:none;
@@ -752,7 +768,7 @@ class MainWindow(QMainWindow):
         alt_btn_row_l = QHBoxLayout(alt_btn_row)
         alt_btn_row_l.setContentsMargins(0, 0, 0, 0); alt_btn_row_l.setSpacing(8)
 
-        self.btn_open_alt = QPushButton("Inspect altitude / airmass")
+        self.btn_open_alt = QPushButton("Inspect plot")
         style_toolbar_button(self.btn_open_alt)
         style_primary_button(self.btn_open_alt)
         self.btn_open_alt.clicked.connect(self.open_altitude_inspector)
@@ -767,6 +783,14 @@ class MainWindow(QMainWindow):
         alt_btn_row_l.addWidget(self.btn_open_alt)
         alt_btn_row_l.addWidget(self.btn_copy_alt)
         alt_btn_row_l.addStretch(1)
+        self.alt_mode = QComboBox()
+        self.alt_mode.addItems(["Altitude", "Airmass"])
+        self.alt_mode.currentIndexChanged.connect(self._update_altitude_display)
+        self.alt_timezone = QComboBox()
+        self.alt_timezone.addItems(["Local time", "UTC"])
+        self.alt_timezone.currentIndexChanged.connect(self._update_altitude_display)
+        alt_btn_row_l.addWidget(self.alt_mode)
+        alt_btn_row_l.addWidget(self.alt_timezone)
         alt_l.addWidget(alt_btn_row)
 
         self.alt_canvas = FigureCanvas(
@@ -775,90 +799,125 @@ class MainWindow(QMainWindow):
                 figsize=(7.8, 4.9),
             )
         )
+        self.alt_mode.setEnabled(False)
+        self.alt_timezone.setEnabled(False)
         alt_l.addWidget(self.alt_canvas, 1)
-        self.alt_canvas.setMinimumSize(0, 0)
+        self.alt_canvas.setMinimumSize(0, 150)
 
         finder_container = QWidget()
         finder_container.setObjectName("plotCard")
         finder_container.setStyleSheet(card_css)
         finder_l = QVBoxLayout(finder_container)
-        finder_l.setContentsMargins(10, 10, 10, 10); finder_l.setSpacing(8)
-        finder_title = QLabel("Finder Charts")
+        finder_l.setContentsMargins(10, 10, 10, 10)
+        finder_l.setSpacing(8)
+        finder_title = QLabel("Finder charts")
         finder_title.setObjectName("plotCardTitle")
-        finder_title.setToolTip("Finder charts for the selected target")
         finder_l.addWidget(finder_title)
+        nav = QHBoxLayout()
+        self.btn_previous_target = QPushButton("‹")
+        self.btn_previous_target.setToolTip("Previous target")
+        self.btn_next_target = QPushButton("›")
+        self.btn_next_target.setToolTip("Next target")
+        self.finder_target = QComboBox()
+        self.finder_target.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.finder_target.setMinimumContentsLength(12)
+        self.finder_target.currentIndexChanged.connect(self._select_finder_target)
+        self.btn_previous_target.clicked.connect(lambda: self._step_target(-1))
+        self.btn_next_target.clicked.connect(lambda: self._step_target(1))
+        nav.addWidget(self.btn_previous_target)
+        nav.addWidget(self.finder_target, 1)
+        nav.addWidget(self.btn_next_target)
+        finder_l.addLayout(nav)
+        self.lbl_selected_target = QLabel("Select a target to view its coordinates and finder charts.")
+        self.lbl_selected_target.setWordWrap(True)
+        finder_l.addWidget(self.lbl_selected_target)
+        self.btn_use_etc = QPushButton("Use target in exposure calculator")
+        self.btn_use_etc.clicked.connect(self.open_exposure_calculator)
+        self.btn_use_etc.setEnabled(False)
+        finder_l.addWidget(self.btn_use_etc)
+        finder_l.addWidget(self.finder_settings)
 
-        finder_btn_row   = QWidget()
-        finder_btn_row_l = QGridLayout(finder_btn_row)
-        finder_btn_row_l.setContentsMargins(0, 0, 0, 0)
-        finder_btn_row_l.setHorizontalSpacing(8)
-        finder_btn_row_l.setVerticalSpacing(6)
-
-        self.btn_open_fov1 = QPushButton("Inspect FOV1")
-        style_toolbar_button(self.btn_open_fov1)
-        style_primary_button(self.btn_open_fov1)
-        self.btn_open_fov1.clicked.connect(lambda: self.open_finder_inspector(1))
-        self.btn_open_fov1.setEnabled(False)
-
-        self.btn_copy_fov1 = QPushButton("Copy FOV1")
-        style_toolbar_button(self.btn_copy_fov1)
-        self.btn_copy_fov1.setIcon(std_icon(self, "SP_DialogSaveButton"))
-        self.btn_copy_fov1.clicked.connect(lambda: self.copy_finder_plot(1))
-        self.btn_copy_fov1.setEnabled(False)
-
-        self.btn_open_fov2 = QPushButton("Inspect FOV2")
-        style_toolbar_button(self.btn_open_fov2)
-        style_primary_button(self.btn_open_fov2)
-        self.btn_open_fov2.clicked.connect(lambda: self.open_finder_inspector(2))
-        self.btn_open_fov2.setEnabled(False)
-
-        self.btn_copy_fov2 = QPushButton("Copy FOV2")
-        style_toolbar_button(self.btn_copy_fov2)
-        self.btn_copy_fov2.setIcon(std_icon(self, "SP_DialogSaveButton"))
-        self.btn_copy_fov2.clicked.connect(lambda: self.copy_finder_plot(2))
-        self.btn_copy_fov2.setEnabled(False)
-
-        finder_btn_row_l.addWidget(self.btn_open_fov1, 0, 0)
-        finder_btn_row_l.addWidget(self.btn_copy_fov1, 0, 1)
-        finder_btn_row_l.addWidget(self.btn_open_fov2, 1, 0)
-        finder_btn_row_l.addWidget(self.btn_copy_fov2, 1, 1)
-        finder_btn_row_l.setColumnStretch(0, 1)
-        finder_btn_row_l.setColumnStretch(1, 1)
-        finder_l.addWidget(finder_btn_row)
-
-        self.finder_tabs     = QTabWidget()
-        self.finder_canvas_1 = FigureCanvas(
-            core.placeholder_figure(
-                "Select a planned target to generate Finder FOV1.",
-                figsize=(7.8, 6.3),
-            )
-        )
-        self.finder_canvas_2 = FigureCanvas(
-            core.placeholder_figure(
-                "Select a planned target to generate Finder FOV2.",
-                figsize=(7.8, 6.3),
-            )
-        )
-        self.finder_tabs.addTab(self.finder_canvas_1, "FOV1")
-        self.finder_tabs.addTab(self.finder_canvas_2, "FOV2")
-        finder_l.addWidget(self.finder_tabs, 1)
-
-        settings_scroll = QScrollArea()
-        settings_scroll.setWidgetResizable(True)
-        settings_scroll.setWidget(self.finder_settings)
-        settings_scroll.setMinimumWidth(230)
         self._finder_splitter = QSplitter(Qt.Horizontal)
-        self._finder_splitter.addWidget(settings_scroll)
-        self._finder_splitter.addWidget(finder_container)
         self._finder_splitter.setChildrenCollapsible(False)
-        self._finder_splitter.setStretchFactor(0, 0)
-        self._finder_splitter.setStretchFactor(1, 1)
-        right_l.addWidget(self._finder_splitter, 1)
-        return alt_container, right
+        for which in (1, 2):
+            panel = QWidget()
+            panel_l = QVBoxLayout(panel)
+            panel_l.setContentsMargins(0, 0, 0, 0)
+            panel_l.setSpacing(4)
+            label = QLabel(f"FOV {which}")
+            label.setObjectName("plotCardTitle")
+            panel_l.addWidget(label)
+            canvas = FigureCanvas(core.placeholder_figure("Select a target.", figsize=(5, 4)))
+            canvas.setMinimumSize(0, 0)
+            panel_l.addWidget(canvas, 1)
+            tools = QHBoxLayout()
+            inspect = QPushButton("Inspect")
+            inspect.clicked.connect(lambda _checked=False, n=which: self.open_finder_inspector(n))
+            copy = QPushButton("Copy")
+            copy.clicked.connect(lambda _checked=False, n=which: self.copy_finder_plot(n))
+            for button in (inspect, copy):
+                button.setEnabled(False)
+                style_toolbar_button(button)
+                tools.addWidget(button)
+            panel_l.addLayout(tools)
+            setattr(self, f"finder_canvas_{which}", canvas)
+            setattr(self, f"btn_open_fov{which}", inspect)
+            setattr(self, f"btn_copy_fov{which}", copy)
+            self._finder_splitter.addWidget(panel)
+            self._finder_splitter.setStretchFactor(which - 1, 1)
+        finder_l.addWidget(self._finder_splitter, 1)
+        self._refresh_target_selector()
+        return alt_container, finder_container
+
+    def _select_finder_target(self, index):
+        if 0 <= index < len(self.plan):
+            self.tbl.setCurrentCell(index, 0)
+            self.tbl.selectRow(index)
+            self.on_row_selected()
+
+    def _step_target(self, delta):
+        index = self.finder_target.currentIndex()
+        self._select_finder_target(max(0, min(len(self.plan)-1, index+delta)))
+
+    def _refresh_target_selector(self):
+        if not hasattr(self, "finder_target"):
+            return
+        index = next((i for i, row in enumerate(self.plan) if row is self._selected_row), -1)
+        with QSignalBlocker(self.finder_target):
+            self.finder_target.clear()
+            for i, row in enumerate(self.plan):
+                self.finder_target.addItem(f"{i+1}. {row.name or 'Unnamed target'}")
+            self.finder_target.setCurrentIndex(index)
+        self.btn_previous_target.setEnabled(index > 0)
+        self.btn_next_target.setEnabled(bool(self.plan) and index < len(self.plan)-1)
+        self.btn_use_etc.setEnabled(index >= 0)
+        row = self._selected_row if index >= 0 else None
+        self.lbl_selected_target.setText(
+            f"{row.name or 'Unnamed target'} · RA {row.ra or '—'} · Dec {row.dec or '—'} · V {row.vmag or '—'}\nAltitude windows: {row.visible_windows}"
+            if row else "Select a target to view its coordinates and finder charts.")
+        self.lbl_selected_target.setToolTip(
+            f"Altitude windows: {row.visible_windows}\n{row.notes}" if row else "")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "planner_page"):
+            self.planner_page.reflow()
+            QTimer.singleShot(0, self._reflow_finders)
+
+    def _reflow_finders(self):
+        # Side-by-side when both charts can be comfortably inspected.
+        wide = self._finder_splitter.parentWidget().width() >= 600
+        orientation = Qt.Horizontal if wide else Qt.Vertical
+        if self._finder_splitter.orientation() != orientation:
+            self._finder_splitter.setOrientation(orientation)
+            self._finder_splitter.setSizes([300, 300])
+        self.planner_page.set_content_heights(730 if wide else 960, 1390 if wide else 1650)
 
     def _set_plot_action_state(self, altitude: bool, fov1: bool, fov2: bool):
         self.btn_open_alt.setEnabled(bool(altitude))
         self.btn_copy_alt.setEnabled(bool(altitude))
+        self.alt_mode.setEnabled(bool(altitude))
+        self.alt_timezone.setEnabled(bool(altitude))
         self.btn_open_fov1.setEnabled(bool(fov1))
         self.btn_copy_fov1.setEnabled(bool(fov1))
         self.btn_open_fov2.setEnabled(bool(fov2))
@@ -913,55 +972,34 @@ class MainWindow(QMainWindow):
         return w
 
     def open_ephemeris_generator(self):
-        if self._ephemeris_dialog is not None and self._ephemeris_dialog.isVisible():
-            self._ephemeris_dialog.raise_()
-            self._ephemeris_dialog.activateWindow()
-            return
-
-        dlg = EphemerisDialog(
-            self,
-            site=core.get_site_config(),
-            planning_date=core.get_planning_date(),
-            min_alt_deg=self._applied_min_alt,
-            max_alt_deg=self._applied_max_alt,
-            finder_fov_w_arcmin=int(self.in_fov2.value()),
-            finder_fov_h_arcmin=int(self.in_fov2_h.value()),
-            finder_mode=self.in_survey.currentText(),
-            finder_roll_deg=float(self.in_roll.value()),
-            finder_flip_horizontal=self.in_flip_horizontal.isChecked(),
-            finder_flip_vertical=self.in_flip_vertical.isChecked(),
-        )
-        self._ephemeris_dialog = dlg
-        dlg.finished.connect(
-            lambda _: setattr(self, "_ephemeris_dialog", None)
-        )
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
+        self.workspace.setCurrentIndex(1)
 
     def open_exposure_calculator(self):
         row = self._selected_row
-        name = row.name if row is not None else ""
-        mag = row.vmag if row is not None else None
-
-        if self._exposure_dialog is not None and self._exposure_dialog.isVisible():
-            self._exposure_dialog.refresh_planner_targets()
-            self._exposure_dialog.raise_()
-            self._exposure_dialog.activateWindow()
-            return
-
-        dlg = ExposureCalculatorDialog(self, target_name=name, target_vmag=mag)
-        self._exposure_dialog = dlg
-        dlg.finished.connect(lambda _: setattr(self, "_exposure_dialog", None))
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
+        if row is not None:
+            self._exposure_dialog.refresh_planner_targets(preferred_row=row)
+            self._exposure_dialog.set_target(row.name, row.vmag, planner_row=row)
+        self.workspace.setCurrentIndex(2)
 
     def _refresh_open_exposure_targets(self, preferred_row=None):
-        """Keep an open calculator synchronized with planner-list changes."""
-        dlg = self._exposure_dialog
-        if dlg is not None and dlg.isVisible():
-            dlg.refresh_planner_targets(preferred_row=preferred_row)
+        if self._exposure_dialog is not None:
+            self._exposure_dialog.refresh_planner_targets(preferred_row=preferred_row)
+
+    def _sync_session_strip(self):
+        site = core.get_site_config()
+        day = core.get_planning_date()
+        self.lbl_session.setText(
+            f"{site.name} · {day:%Y-%m-%d} · {site.timezone} · "
+            f"Alt {self._applied_min_alt:g}–{self._applied_max_alt:g}°\n"
+            f"Sunset {self.lbl_sunset.text()} · Moon (20:00) {self.lbl_moon_alt.text()} / "
+            f"{self.lbl_moon_illum.text()} · Cloud now / +1h {self.lbl_cloud_now.text()} / {self.lbl_cloud_next.text()}"
+        )
+
+    def _sync_ephemeris_finder(self):
+        if self._ephemeris_dialog is not None:
+            self._ephemeris_dialog.update_finder_settings(
+                int(self.in_fov2.value()), int(self.in_fov2_h.value()), self.in_survey.currentText(),
+                float(self.in_roll.value()), self.in_flip_horizontal.isChecked(), self.in_flip_vertical.isChecked())
 
     def refresh_sky(self):
         # Each request captures the site/date that created it. Older responses
@@ -971,12 +1009,14 @@ class MainWindow(QMainWindow):
         site = core.get_site_config()
         planning_date = core.get_planning_date()
 
+        for label in (self.lbl_sunset, self.lbl_moon_alt, self.lbl_moon_illum, self.lbl_cloud_now, self.lbl_cloud_next):
+            label.setText("Updating…")
+            label.setToolTip("")
+        self._sync_session_strip()
         if self._sky_workers:
             self._sky_pending = True
             return
         self._sky_pending = False
-        for label in (self.lbl_sunset, self.lbl_moon_alt, self.lbl_moon_illum, self.lbl_cloud_now, self.lbl_cloud_next):
-            label.setText("Updating…")
         self.statusBar().showMessage("Refreshing sky conditions…")
         worker = SkyConditionsWorker(request_id, site, planning_date)
         self._sky_workers.add(worker)
@@ -1003,6 +1043,7 @@ class MainWindow(QMainWindow):
             )
             self.lbl_moon_illum.setToolTip(cond.get("moon_illum_error", ""))
 
+            self._sync_session_strip()
             if cond.get("weather_pending"):
                 return
             cloud_now = cond.get("cloud_now_pct")
@@ -1016,6 +1057,7 @@ class MainWindow(QMainWindow):
             )
             self.lbl_cloud_now.setToolTip(cond.get("cloud_now_valid") or cond.get("cloud_error", ""))
             self.lbl_cloud_next.setToolTip(cond.get("cloud_next_valid") or cond.get("cloud_error", ""))
+            self._sync_session_strip()
             self.statusBar().showMessage("Sky conditions updated.")
 
         def _failed(result_id, message):
@@ -1024,6 +1066,7 @@ class MainWindow(QMainWindow):
                     if label.text() == "Updating…":
                         label.setText("unavailable")
                         label.setToolTip(message)
+                self._sync_session_strip()
                 self.statusBar().showMessage(
                     f"Sky conditions unavailable: {message}", 5000
                 )
@@ -1059,7 +1102,9 @@ class MainWindow(QMainWindow):
                           name=core.DEFAULT_SITE_NAME if (abs(self.lat_spin.value()-core.DEFAULT_LAT)<1e-6 and abs(self.lon_spin.value()-core.DEFAULT_LON)<1e-6) else None)
             self._applied_min_alt = float(self.in_min_alt.value())
             self._applied_max_alt = float(self.in_max_alt.value())
-            self.lbl_session.setText(f"{selected_date:%Y-%m-%d}  ·  {tz}  ·  {self.lat_spin.value():.4f}°, {self.lon_spin.value():.4f}°  ·  altitude {self.in_min_alt.value()}–{self.in_max_alt.value()}°")
+            self._sync_session_strip()
+            self._ephemeris_dialog.update_session(core.get_site_config(), selected_date,
+                                                  self._applied_min_alt, self._applied_max_alt)
             if not initial:
                 self.refresh_sky()
 
@@ -1122,7 +1167,7 @@ class MainWindow(QMainWindow):
             self._append_table_row(row)
             self._invalidate_results()
             self._update_target_count()
-            self._refresh_open_exposure_targets(preferred_row=row)
+            self._refresh_open_exposure_targets()
             self.in_name.clear()
             self.in_ra.clear()
             self.in_dec.clear()
@@ -1175,6 +1220,7 @@ class MainWindow(QMainWindow):
         self._last_names  = []
         self._selected_row = None
         self._raw_finder  = {}
+        self._refresh_target_selector()
         self._invalidate_finders()
         for dlg in (self._finder_dialog_fov1, self._finder_dialog_fov2, self._alt_dialog):
             if dlg is not None:
@@ -1264,12 +1310,13 @@ class MainWindow(QMainWindow):
 
     def _update_target_count(self):
         self.lbl_targets.setText(f"{len(self.plan)} targets · Priority 1 is highest. Select a row for finder charts.")
+        self._refresh_target_selector()
 
     def _invalidate_results(self):
         self._last_coords = []
         self._last_names = []
         self._set_altitude_fig(core.placeholder_figure("Run Plan Observations to refresh altitude windows."))
-        self._set_plot_action_state(False, False, False)
+        self._set_plot_action_state(False, self.btn_open_fov1.isEnabled(), self.btn_open_fov2.isEnabled())
         for i, row in enumerate(self.plan):
             row.visible_windows = "—"
             item = self.tbl.item(i, 5)
@@ -1281,20 +1328,29 @@ class MainWindow(QMainWindow):
 
     def _invalidate_finders(self):
         self._finder_request_id += 1
+        self._finder_pending = False
         self._raw_finder.clear()
         self._open_finder_dialog_request = None
         for worker in self._finder_workers:
             worker.requestInterruption()
         self._set_plot_action_state(self.btn_open_alt.isEnabled(), False, False)
         if self._selected_row is None:
-            msg = "Select a target in the Targets tab."
+            msg = "Select a target."
         else:
-            msg = f"Finder charts for {self._selected_row.name or 'target'} are not ready."
+            msg = "Finder not ready."
         self._set_finder_figs(core.placeholder_figure(msg), core.placeholder_figure(msg))
 
     def _on_workspace_changed(self, index):
-        if index == 2 and self._selected_row is not None and not self._raw_finder:
-            self._finder_select_debounce.start()
+        if index == 0:
+            QTimer.singleShot(0, self._reflow_finders)
+            if self._selected_row is not None and not self._raw_finder:
+                self._finder_select_debounce.start()
+        elif index == 1:
+            self._sync_ephemeris_finder()
+            self._ephemeris_dialog.activate_workspace()
+        elif index == 2:
+            self._refresh_open_exposure_targets()
+
 
     def plan_observations(self):
         if self._planning_active:
@@ -1316,6 +1372,7 @@ class MainWindow(QMainWindow):
         self.btn_clear.setEnabled(False)
         self._set_planning_controls(False)
         self._invalidate_results()
+        self.lbl_plan_progress.setVisible(True)
         self.lbl_plan_progress.setText("Starting planner…")
         self.statusBar().showMessage("Planning observations…")
 
@@ -1364,6 +1421,7 @@ class MainWindow(QMainWindow):
         if request_id != self._plan_request_id:
             return
         self.lbl_plan_progress.setText("")
+        self.lbl_plan_progress.setVisible(False)
         self.statusBar().showMessage("Planning failed.")
         QMessageBox.critical(self, "Planning failed", msg)
 
@@ -1394,53 +1452,62 @@ class MainWindow(QMainWindow):
             self._set_plot_action_state(False, False, False)
 
         self.lbl_plan_progress.setText("")
+        self.lbl_plan_progress.setVisible(False)
         if self.tbl.rowCount() > 0:
             index = next((i for i, row in enumerate(self.plan) if row.name == previous_name), 0)
+            self.tbl.setCurrentCell(index, 0)
             self.tbl.selectRow(index)
             self.on_row_selected()
 
-        preferred = self.plan[0] if self.plan else None
-        self._refresh_open_exposure_targets(preferred_row=preferred)
+        self._refresh_open_exposure_targets()
         self.statusBar().showMessage("Planning complete.")
 
     def _finder_settings_changed(self, *_):
+        self._sync_ephemeris_finder()
         if self._selected_row is not None:
             self._invalidate_finders()
             self._finder_fov_debounce.start()
 
     def refresh_finders_for_selected(self):
         if self._selected_row is not None:
-            self._finder_request_id += 1
-            self._raw_finder.clear()
-            self._set_plot_action_state(self.btn_open_alt.isEnabled(), False, False)
+            self._invalidate_finders()
             self._start_finder_for_current_row()
 
     def on_row_selected(self):
         r = self.tbl.currentRow()
-        if r < 0:
-            idxs = self.tbl.selectionModel().selectedRows()
+        idxs = self.tbl.selectionModel().selectedRows()
+        if r not in [idx.row() for idx in idxs]:
             r = idxs[0].row() if idxs else -1
         if r < 0 or r >= len(self.plan):
             if self._selected_row is not None:
                 self._selected_row = None
                 self._invalidate_finders()
+                self._refresh_target_selector()
+                self._highlight_selected_altitude()
             return
         if self._selected_row is self.plan[r]:
             return
         self._selected_row = self.plan[r]
         self._invalidate_finders()
+        self._refresh_target_selector()
+        self._highlight_selected_altitude()
         # Existing inspector is tied to one target; close it before a new target loads.
         for dialog in (self._finder_dialog_fov1, self._finder_dialog_fov2):
             if dialog is not None:
                 dialog.close()
-        if self.workspace.currentIndex() == 2:
+        if self.workspace.currentIndex() == 0:
             self._finder_select_debounce.start()
 
     def _start_finder_for_current_row(self):
         row = self._selected_row
-        if row is None:
+        if row is None or getattr(self, "_closing_after_work", False):
             return
         if not (row.ra and row.dec) or row.ra == "—" or row.dec == "—":
+            self.statusBar().showMessage("Resolve this target with Plan Observations first.")
+            return
+        try:
+            core.parse_radec(row.ra, row.dec)
+        except Exception:
             self.statusBar().showMessage("Resolve this target with Plan Observations first.")
             return
         if self._finder_workers:
@@ -1461,13 +1528,13 @@ class MainWindow(QMainWindow):
         self._set_single_finder_fig(
             1,
             core.placeholder_figure(
-                f"Loading Finder FOV1 for {row.name}…", figsize=(7.8, 6.3)
+                "Loading FOV 1…", figsize=(7.8, 6.3)
             ),
         )
         self._set_single_finder_fig(
             2,
             core.placeholder_figure(
-                f"Loading Finder FOV2 for {row.name}…", figsize=(7.8, 6.3)
+                "Loading FOV 2…", figsize=(7.8, 6.3)
             ),
         )
         self._set_plot_action_state(self.btn_open_alt.isEnabled(), False, False)
@@ -1500,10 +1567,10 @@ class MainWindow(QMainWindow):
             return
         self.statusBar().showMessage(f"Finder chart failed: {msg}", 7000)
         self._set_single_finder_fig(
-            1, core.placeholder_figure("Finder FOV1 unavailable. Try Update Finder Charts.")
+            1, core.placeholder_figure("FOV 1 unavailable. Retry.")
         )
         self._set_single_finder_fig(
-            2, core.placeholder_figure("Finder FOV2 unavailable. Try Update Finder Charts.")
+            2, core.placeholder_figure("FOV 2 unavailable. Retry.")
         )
         self._set_plot_action_state(self.btn_open_alt.isEnabled(), False, False)
 
@@ -1549,6 +1616,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Finder charts updated." if data1 is not None and data2 is not None else "Some finder charts unavailable; retry or select another survey.")
 
     def _apply_roll_from_cache(self):
+        self._sync_ephemeris_finder()
         roll = float(self.in_roll.value())
         row  = self._selected_row
         name = row.name if row else ""
@@ -1645,16 +1713,18 @@ class MainWindow(QMainWindow):
 
     def _bind_altitude_click(self):
         self.alt_canvas.mpl_connect("button_press_event",
-                                    lambda e: self.open_altitude_inspector())
+                                    lambda e: self.open_altitude_inspector() if self.btn_open_alt.isEnabled() else None)
 
     def _bind_finder_clicks(self):
         self.finder_canvas_1.mpl_connect("button_press_event",
-                                          lambda e: self.open_finder_inspector(1))
+                                          lambda e: self.open_finder_inspector(1) if self.btn_open_fov1.isEnabled() else None)
         self.finder_canvas_2.mpl_connect("button_press_event",
-                                          lambda e: self.open_finder_inspector(2))
+                                          lambda e: self.open_finder_inspector(2) if self.btn_open_fov2.isEnabled() else None)
 
     def closeEvent(self, event):
         self._finder_select_debounce.stop()
+        self._ephemeris_dialog.stop_pending()
+        self._exposure_dialog._closing_after_work = True
         self._finder_fov_debounce.stop()
         self._roll_debounce.stop()
         self._update_timer.stop()
@@ -1686,58 +1756,73 @@ class MainWindow(QMainWindow):
         except Exception: pass
         self.alt_canvas.deleteLater()
         self.alt_canvas = FigureCanvas(fig)
-        self.alt_canvas.setMinimumSize(0, 0)
+        self.alt_canvas.setMinimumSize(0, 150)
         layout.addWidget(self.alt_canvas, 1)
         self._bind_altitude_click()
+        self._altitude_original = [(line, np.asarray(line.get_ydata(), dtype=float).copy(), line.get_label())
+                                   for line in fig.axes[0].lines] if fig.axes and self._last_coords else []
+        self._update_altitude_display()
+        self._highlight_selected_altitude()
+
+    def _update_altitude_display(self, *_):
+        original = getattr(self, "_altitude_original", [])
+        if not original or not self.alt_canvas.figure.axes:
+            return
+        ax = self.alt_canvas.figure.axes[0]
+        airmass = self.alt_mode.currentIndex() == 1
+        for line, altitude, label in original:
+            if airmass:
+                sine = np.sin(np.deg2rad(altitude))
+                y = np.full_like(sine, np.nan)
+                np.divide(1, sine, out=y, where=sine > 0)
+                line.set_ydata(y)
+            else:
+                line.set_ydata(altitude)
+            if label in ("Moon (alt)", "Moon (airmass)"):
+                line.set_label("Moon (airmass)" if airmass else "Moon (alt)")
+        ax.set_ylim((6, 1) if airmass else (0, 90))
+        ax.set_ylabel("Airmass (sec z)" if airmass else "Altitude (°)", color="white")
+        tz = timezone.utc if self.alt_timezone.currentIndex() else ZoneInfo(core.get_site_config().timezone)
+        ax.set_xlabel("UTC" if self.alt_timezone.currentIndex() else "Local time", color="white")
+        ax.xaxis.set_major_locator(mdates.HourLocator(interval=2, tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=tz))
+        legend = ax.get_legend()
+        if legend:
+            for text in legend.get_texts():
+                if text.get_text().startswith("Moon ("):
+                    text.set_text("Moon (airmass)" if airmass else "Moon (alt)")
+        self.alt_canvas.draw_idle()
+
+    def _highlight_selected_altitude(self):
+        if not self._last_names or not self.alt_canvas.figure.axes:
+            return
+        selected = self._selected_row.name if self._selected_row else None
+        for line in self.alt_canvas.figure.axes[0].lines:
+            if line.get_label() in self._last_names:
+                line.set_linewidth(3.2 if line.get_label() == selected else 1.5)
+                line.set_alpha(1.0 if selected is None or line.get_label() == selected else 0.55)
+        self.alt_canvas.draw_idle()
 
     def _set_single_finder_fig(self, which_fov: int, fig):
-        if which_fov == 1:
-            old_canvas = self.finder_canvas_1
-            tab_label = "FOV1"
-        else:
-            old_canvas = self.finder_canvas_2
-            tab_label = "FOV2"
-
-        index = self.finder_tabs.indexOf(old_canvas)
-        if index < 0:
-            index = 0 if which_fov == 1 else min(1, self.finder_tabs.count())
-        try:
-            core.plt.close(old_canvas.figure)
-        except Exception:
-            pass
-        self.finder_tabs.removeTab(index)
+        old_canvas = getattr(self, f"finder_canvas_{which_fov}")
+        layout = old_canvas.parentWidget().layout()
+        index = layout.indexOf(old_canvas)
+        layout.removeWidget(old_canvas)
+        try: core.plt.close(old_canvas.figure)
+        except Exception: pass
+        old_canvas.hide()
         old_canvas.deleteLater()
-
-        new_canvas = FigureCanvas(fig)
-        new_canvas.setMinimumSize(0, 0)
-        self.finder_tabs.insertTab(index, new_canvas, tab_label)
-        if which_fov == 1:
-            self.finder_canvas_1 = new_canvas
-            new_canvas.mpl_connect(
-                "button_press_event", lambda e: self.open_finder_inspector(1)
-            )
-        else:
-            self.finder_canvas_2 = new_canvas
-            new_canvas.mpl_connect(
-                "button_press_event", lambda e: self.open_finder_inspector(2)
-            )
+        canvas = FigureCanvas(fig)
+        canvas.setMinimumSize(0, 0)
+        layout.insertWidget(index, canvas, 1)
+        setattr(self, f"finder_canvas_{which_fov}", canvas)
+        canvas.mpl_connect("button_press_event",
+                           lambda e: self.open_finder_inspector(which_fov)
+                           if getattr(self, f"btn_open_fov{which_fov}").isEnabled() else None)
 
     def _set_finder_figs(self, fig1, fig2):
-        try: core.plt.close(self.finder_canvas_1.figure)
-        except Exception: pass
-        try: core.plt.close(self.finder_canvas_2.figure)
-        except Exception: pass
-
-        index = max(0, self.finder_tabs.currentIndex())
-        self.finder_tabs.clear()
-        self.finder_canvas_1.deleteLater()
-        self.finder_canvas_2.deleteLater()
-        self.finder_canvas_1 = FigureCanvas(fig1)
-        self.finder_canvas_2 = FigureCanvas(fig2)
-        self.finder_tabs.addTab(self.finder_canvas_1, "FOV1")
-        self.finder_tabs.addTab(self.finder_canvas_2, "FOV2")
-        self.finder_tabs.setCurrentIndex(index)
-        self._bind_finder_clicks()
+        self._set_single_finder_fig(1, fig1)
+        self._set_single_finder_fig(2, fig2)
 
     def _append_table_row(self, row: PlanRow):
         r = self.tbl.rowCount()

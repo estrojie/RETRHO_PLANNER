@@ -24,7 +24,8 @@ def build_collection() -> Tuple[List[tuple], List[tuple], List[str]]:
     Only package data and dynamic imports that RHO Planner actually relies on
     are added here.
     """
-    datas: List[tuple] = []
+    asset_dir = Path(__file__).resolve().parents[1] / "assets"
+    datas: List[tuple] = [(str(asset_dir / f"spin-{direction}.xpm"), "assets") for direction in ("up", "down")]
     binaries: List[tuple] = []
     hiddenimports: List[str] = [
         "matplotlib.backends.backend_qtagg",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import sys
 from io       import BytesIO
+from pathlib import Path
 
 
 
@@ -13,9 +14,57 @@ from PySide6.QtGui     import (
     QColor, QPalette,
 )
 from PySide6.QtWidgets import (
-    QApplication, QWidget, QFormLayout, QPushButton, QMessageBox, QLineEdit, QComboBox, QSizePolicy, QStyle, QAbstractSpinBox,
+    QApplication, QWidget, QFormLayout, QPushButton, QMessageBox, QLineEdit, QComboBox, QSizePolicy, QStyle, QAbstractSpinBox, QScrollArea, QSplitter, QFrame,
 )
 
+
+
+class AdaptiveWorkspace(QScrollArea):
+    """Two resizable panes, stacked at narrow widths, scrollable on short displays.
+
+    The same widget instances stay mounted when orientation changes, preserving
+    selections, results and input state. Scroll only when content cannot fit.
+    """
+    def __init__(self, first, second, *, threshold=1100, wide_height=650, compact_height=1100):
+        super().__init__()
+        self.threshold = threshold
+        self.wide_height = wide_height
+        self.compact_height = compact_height
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(first)
+        self.splitter.addWidget(second)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.setWidget(self.splitter)
+        self._compact = None
+        self._reset_sizes = False
+
+    def set_content_heights(self, wide, compact):
+        self.wide_height, self.compact_height = wide, compact
+        self.reflow()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.reflow()
+
+    def _equalize(self):
+        if not self._reset_sizes:
+            return
+        self._reset_sizes = False
+        extent = self.splitter.height() if self._compact else self.splitter.width()
+        self.splitter.setSizes([extent // 2, extent - extent // 2])
+
+    def reflow(self):
+        compact = self.viewport().width() < self.threshold
+        if compact != self._compact:
+            self._compact = compact
+            self.splitter.setOrientation(Qt.Vertical if compact else Qt.Horizontal)
+            self._reset_sizes = True
+            QTimer.singleShot(0, self._equalize)
+        self.splitter.setMinimumHeight(self.compact_height if compact else self.wide_height)
 
 
 def std_icon(widget: QWidget, enum_name: str):
@@ -89,7 +138,7 @@ def configure_interactive_widgets(root: QWidget):
         # those child editors directly can distort native/macOS geometry, so
         # only normalize standalone text-entry fields.
         parent = edit.parentWidget()
-        if isinstance(parent, (QAbstractSpinBox, QComboBox)):
+        if isinstance(parent, (QAbstractSpinBox, QScrollArea, QSplitter, QFrame, QComboBox)):
             continue
         edit.setMinimumHeight(max(30, edit.minimumHeight()))
         edit.setMinimumWidth(max(100, edit.minimumWidth()))
@@ -167,52 +216,61 @@ def apply_app_style(app: QApplication):
     # plain QWidget/QDialog/container surfaces that Linux/Fusion would
     # otherwise paint with the host desktop's light system colors.
     palette = QPalette()
-    palette.setColor(QPalette.Window, QColor("#181a1f"))
+    palette.setColor(QPalette.Window, QColor("#111720"))
     palette.setColor(QPalette.WindowText, QColor("#e5e5e5"))
-    palette.setColor(QPalette.Base, QColor("#14161b"))
-    palette.setColor(QPalette.AlternateBase, QColor("#202329"))
-    palette.setColor(QPalette.ToolTipBase, QColor("#23262c"))
+    palette.setColor(QPalette.Base, QColor("#111720"))
+    palette.setColor(QPalette.AlternateBase, QColor("#18212d"))
+    palette.setColor(QPalette.ToolTipBase, QColor("#18212d"))
     palette.setColor(QPalette.ToolTipText, QColor("#ffffff"))
     palette.setColor(QPalette.Text, QColor("#e5e5e5"))
-    palette.setColor(QPalette.Button, QColor("#2a2d33"))
+    palette.setColor(QPalette.Button, QColor("#202c3a"))
     palette.setColor(QPalette.ButtonText, QColor("#f0f0f0"))
     palette.setColor(QPalette.BrightText, QColor("#ffffff"))
-    palette.setColor(QPalette.Link, QColor("#79b8ff"))
+    palette.setColor(QPalette.Link, QColor("#82baf7"))
     palette.setColor(QPalette.Highlight, QColor("#1b4f8a"))
     palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
-    palette.setColor(QPalette.PlaceholderText, QColor("#707784"))
+    palette.setColor(QPalette.PlaceholderText, QColor("#8192a5"))
 
     # Keep disabled controls readable without falling back to the host palette.
-    palette.setColor(QPalette.Disabled, QPalette.WindowText, QColor("#707784"))
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#707784"))
+    palette.setColor(QPalette.Disabled, QPalette.WindowText, QColor("#8192a5"))
+    palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#8192a5"))
     palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#888888"))
     app.setPalette(palette)
 
-    app.setStyleSheet("""
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    stylesheet = """
     QMainWindow {
-        background-color: #181a1f;
+        background-color: #111720;
     }
     QDialog, QMessageBox {
-        background-color:#181a1f;
+        background-color:#111720;
         color:#e5e5e5;
     }
     QWidget#mainPanel {
         background-color:transparent;
     }
     QScrollArea, QScrollArea > QWidget > QWidget {
-        background-color:#181a1f;
+        background-color:#111720;
     }
+    QWidget#sessionStrip { background:#18212d; border:1px solid #303d4b; border-radius:7px; }
+    QSplitter::handle { background:#303d4b; }
+    QScrollBar:vertical { background:#111720; width:12px; margin:0; }
+    QScrollBar:horizontal { background:#111720; height:12px; margin:0; }
+    QScrollBar::handle { background:#526176; border-radius:5px; min-height:25px; min-width:25px; }
+    QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; }
+    QScrollBar::add-page, QScrollBar::sub-page { background:none; }
+
     QMenuBar {
-        background-color:#181a1f;
+        background-color:#111720;
         color:#e5e5e5;
     }
     QMenuBar::item:selected {
         background-color:#353f50;
     }
     QMenu {
-        background-color:#202329;
+        background-color:#18212d;
         color:#e5e5e5;
-        border:1px solid #3a3d45;
+        border:1px solid #303d4b;
     }
     QMenu::item:selected {
         background-color:#315d8a;
@@ -220,16 +278,16 @@ def apply_app_style(app: QApplication):
     }
     QLabel { color: #d7d7d7; }
     QGroupBox {
-        border:1px solid #3a3d45; border-radius:8px; margin-top:10px;
+        border:1px solid #303d4b; border-radius:8px; margin-top:10px;
         padding:8px; font-weight:600; color:#d0d0d0;
-        background-color:rgba(21,23,28,0.55);
+        background-color:#18212d;
     }
     QGroupBox::title {
         subcontrol-origin:margin; subcontrol-position:top left;
         left:12px; padding:0 6px; color:#cfcfcf;
     }
     QLineEdit, QSpinBox, QDoubleSpinBox, QDateEdit, QComboBox {
-        background-color:#14161b; border:1px solid #3a3d45; border-radius:6px;
+        background-color:#111720; border:1px solid #303d4b; border-radius:6px;
         padding:5px 7px; min-height:22px; color:#e5e5e5;
         selection-background-color:#2b6cb0;
     }
@@ -237,40 +295,40 @@ def apply_app_style(app: QApplication):
     QDateEdit:focus, QComboBox:focus { border:1px solid #4a90e2; }
     QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
     QDateEdit:disabled, QComboBox:disabled {
-        background-color:#202329;
+        background-color:#18212d;
         border:1px solid #2d3139;
-        color:#707784;
+        color:#8192a5;
     }
     QSpinBox::up-button, QDoubleSpinBox::up-button,
     QSpinBox::down-button, QDoubleSpinBox::down-button {
-        background:#8d9bad; width:18px; border:1px solid #526176;
+        background:#26374a; width:18px; border:1px solid #405068;
     }
     QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
-    QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
-        background:#b2c4d8;
-    }
+    QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover { background:#315d8a; }
+    QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image:url("SPIN_UP"); width:9px; height:5px; }
+    QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image:url("SPIN_DOWN"); width:9px; height:5px; }
     QCheckBox::indicator { width:15px; height:15px; border:1px solid #758398; border-radius:3px; }
     QCheckBox::indicator:checked { background:#568bc6; border:2px solid #b5d7ff; }
-    QCheckBox:disabled, QLabel:disabled { color:#707784; }
+    QCheckBox:disabled, QLabel:disabled { color:#8192a5; }
     QPushButton {
-        background-color:#2a2d33; border:1px solid #3a3d45;
-        padding:7px 10px; border-radius:6px; color:#f0f0f0;
+        background-color:#202c3a; border:1px solid #303d4b;
+        padding:5px 9px; border-radius:6px; color:#f0f0f0;
     }
     QPushButton:hover {
         background-color:#353f50; border:1px solid #5a8fd8;
     }
     QPushButton:pressed { background-color:#244d7a; border:1px solid #79aef0; }
     QPushButton[primaryButton="true"] {
-        background-color:#24476d; border:1px solid #4a78a8; font-weight:600;
+        background-color:#2f6091; border:1px solid #4a78a8; font-weight:600;
     }
     QPushButton[primaryButton="true"]:hover {
-        background-color:#2c6395; border:1px solid #79b8ff; color:#ffffff;
+        background-color:#2c6395; border:1px solid #82baf7; color:#ffffff;
     }
     QPushButton[toolbarButton="true"] {
-        background-color:#262b34; border:1px solid #41506a; padding:7px 12px;
+        background-color:#262b34; border:1px solid #41506a; padding:5px 9px;
     }
     QPushButton[toolbarButton="true"]:hover {
-        background-color:#315d8a; border:1px solid #79b8ff; color:#ffffff;
+        background-color:#315d8a; border:1px solid #82baf7; color:#ffffff;
     }
     QPushButton[toolbarButton="true"]:pressed {
         background-color:#1f5fa6; border:1px solid #79aef0;
@@ -278,29 +336,31 @@ def apply_app_style(app: QApplication):
     QPushButton[toolbarButton="true"]:checked {
         background-color:#1b4f8a; border:1px solid #4a90e2; color:#ffffff;
     }
-    QPushButton:disabled { color:#888; background-color:#23262c; border-color:#2c2f36; }
+    QPushButton:disabled { color:#888; background-color:#18212d; border-color:#2c2f36; }
     QPushButton:checked  { background-color:#1b4f8a; border:1px solid #4a90e2; color:#ffffff; }
     QPushButton:checked:hover { background-color:#2262a6; }
     QTabWidget::pane {
-        border:1px solid #3a3d45; border-radius:8px; top:-1px;
-        background-color:rgba(21,23,28,0.35);
+        border:1px solid #303d4b; border-radius:8px; top:-1px;
+        background-color:#111720;
     }
     QTabBar::tab {
-        background:#2a2d33; padding:8px 14px; border:1px solid #3a3d45;
+        background:#202c3a; padding:8px 14px; border:1px solid #303d4b;
         border-bottom:none; border-top-left-radius:7px; border-top-right-radius:7px;
         color:#cfcfcf; margin-right:2px;
     }
-    QTabBar::tab:selected { background:#1b1d23; color:#ffffff; border-top:2px solid #79b8ff; }
+    QTabBar::tab:selected { background:#18212d; color:#ffffff; border-top:2px solid #82baf7; }
     QTableWidget {
-        background-color:rgba(18,20,25,0.55); border:1px solid #3a3d45;
+        background-color:#111720; border:1px solid #303d4b;
         border-radius:8px; gridline-color:#2f323a; color:#e5e5e5;
         selection-background-color:#1b4f8a; selection-color:#ffffff;
     }
     QHeaderView::section {
-        background-color:#23262c; padding:6px; border:1px solid #3a3d45;
+        background-color:#18212d; padding:6px; border:1px solid #303d4b;
         color:#dcdcdc; font-weight:600;
     }
     QStatusBar {
-        background-color:rgba(18,20,25,0.65); border-top:1px solid #3a3d45; color:#cfcfcf;
+        background-color:rgba(18,20,25,0.65); border-top:1px solid #303d4b; color:#cfcfcf;
     }
-    """)
+    """
+    app.setStyleSheet(stylesheet.replace("SPIN_UP", (assets / "spin-up.xpm").as_posix())
+                     .replace("SPIN_DOWN", (assets / "spin-down.xpm").as_posix()))

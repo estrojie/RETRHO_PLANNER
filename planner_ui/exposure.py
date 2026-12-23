@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 import planner_core as core
 
 from planner_ui.common import (fit_window_to_screen, configure_interactive_widgets,
-    style_toolbar_button, style_primary_button, std_icon, defer_close)
+    style_toolbar_button, style_primary_button, std_icon, defer_close, AdaptiveWorkspace)
 from planner_ui.workers import PhotometryWorker
 
 class ExposureCalculatorDialog(QDialog):
@@ -47,22 +47,20 @@ class ExposureCalculatorDialog(QDialog):
 
     TECHNICAL_COLUMNS = (1, 2, 3, 4)
 
-    def __init__(self, parent=None, target_name: str = "", target_vmag=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, target_name: str = "", target_vmag=None, *, embedded=False):
+        super().__init__(parent, Qt.Widget if embedded else Qt.Dialog)
+        self._embedded = embedded
         self.parent_window = parent
         self._results = []
         self._updating_target_fields = False
         self._magnitude_is_user_valid = False
         self._photometry_workers: set = set()
+        self._photometry_revision = 0
         self.setWindowTitle("RHO Exposure Time Calculator")
-        self.setWindowFlags(
-            self.windowFlags()
-            | Qt.WindowMinimizeButtonHint
-            | Qt.WindowMaximizeButtonHint
-            | Qt.WindowCloseButtonHint
-        )
-        self.setSizeGripEnabled(True)
-        self._size_for_available_screen(parent)
+        if not embedded:
+            self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+            self.setSizeGripEnabled(True)
+            self._size_for_available_screen(parent)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -74,7 +72,11 @@ class ExposureCalculatorDialog(QDialog):
             "instrument and observing assumptions."
         )
         intro.setWordWrap(True)
-        root.addWidget(intro)
+        inputs = QWidget()
+        input_l = QVBoxLayout(inputs)
+        input_l.setContentsMargins(0, 0, 0, 0)
+        input_l.setSpacing(8)
+        input_l.addWidget(intro)
 
         target_box = QGroupBox("Target and Camera Setup")
         target_grid = QGridLayout(target_box)
@@ -275,16 +277,37 @@ class ExposureCalculatorDialog(QDialog):
         target_grid.addWidget(peak_counts_widget, 8, 3)
         target_grid.setColumnStretch(1, 1)
         target_grid.setColumnStretch(3, 2)
-        root.addWidget(target_box)
-
-        self.etc_splitter = QSplitter(Qt.Vertical)
-        self.etc_splitter.setChildrenCollapsible(False)
-        root.addWidget(self.etc_splitter, 1)
+        # Two-column form fits the left half of the desktop workspace.
+        # Reflow the existing controls instead of duplicating input state.
+        entries = []
+        for row in range(9):
+            for col in (0, 2):
+                label_item = target_grid.itemAtPosition(row, col)
+                field_item = target_grid.itemAtPosition(row, col + 1)
+                if label_item is None or field_item is None:
+                    continue
+                label, field = label_item.widget(), field_item.widget()
+                if isinstance(label, QLabel) and field is not None:
+                    entries.append((label, field))
+        for label, field in entries:
+            target_grid.removeWidget(label)
+            target_grid.removeWidget(field)
+        for row, (label, field) in enumerate(entries):
+            target_grid.addWidget(label, row, 0)
+            target_grid.addWidget(field, row, 1)
+        target_grid.setColumnStretch(1, 1)
+        target_grid.setColumnStretch(3, 0)
+        # A narrow left pane must not force the whole window to grow.
+        area_l.setDirection(QVBoxLayout.TopToBottom)
+        color_l.setDirection(QVBoxLayout.TopToBottom)
+        peak_sb_l.setDirection(QVBoxLayout.TopToBottom)
+        input_l.addWidget(target_box)
 
         self.etc_tabs = QTabWidget()
         self.etc_tabs.addTab(self._build_simple_page(), "Quick")
         self.etc_tabs.addTab(self._build_advanced_page(), "Advanced")
-        self.etc_splitter.addWidget(self.etc_tabs)
+        self.etc_tabs.setMinimumHeight(240)
+        input_l.addWidget(self.etc_tabs, 1)
 
         result_box = QGroupBox("Estimated Exposure Plan")
         result_l = QVBoxLayout(result_box)
@@ -296,8 +319,9 @@ class ExposureCalculatorDialog(QDialog):
         self.etc_summary.setWordWrap(True)
         self.etc_show_technical = QCheckBox("Show technical columns")
         self.etc_show_technical.toggled.connect(self._set_technical_columns)
-        result_tools.addWidget(self.etc_summary, 1)
+        result_l.addWidget(self.etc_summary)
         result_tools.addWidget(self.etc_show_technical)
+        result_tools.addStretch(1)
         result_l.addLayout(result_tools)
 
         self.etc_highlights = QLabel("")
@@ -324,14 +348,9 @@ class ExposureCalculatorDialog(QDialog):
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         for col in (1, 2, 3, 4, 5, 6, 7, 8):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(9, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(9, QHeaderView.Interactive)
+        self.etc_table.setColumnWidth(9, 300)
         result_l.addWidget(self.etc_table, 1)
-        self.etc_splitter.addWidget(result_box)
-        self.etc_splitter.setStretchFactor(0, 0)
-        self.etc_splitter.setStretchFactor(1, 1)
-        self.etc_splitter.setSizes([190, 520])
-
-        buttons = QHBoxLayout()
         self.etc_btn_calculate = QPushButton("Calculate Exposure Plan")
         self.etc_btn_calculate.setIcon(std_icon(self, "SP_MediaPlay"))
         self.etc_btn_calculate.clicked.connect(self.calculate)
@@ -341,14 +360,23 @@ class ExposureCalculatorDialog(QDialog):
         self.etc_btn_copy.setIcon(std_icon(self, "SP_DialogSaveButton"))
         self.etc_btn_copy.clicked.connect(self.copy_results)
 
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-
-        buttons.addWidget(self.etc_btn_calculate)
-        buttons.addWidget(self.etc_btn_copy)
-        buttons.addStretch(1)
-        buttons.addWidget(close_btn)
-        root.addLayout(buttons)
+        result_tools.addWidget(self.etc_btn_copy)
+        input_panel = QWidget()
+        input_panel_l = QVBoxLayout(input_panel)
+        input_panel_l.setContentsMargins(0, 0, 0, 0)
+        input_panel_l.addWidget(self._scrollable(inputs), 1)
+        input_panel_l.addWidget(self.etc_btn_calculate)
+        input_panel.setMinimumWidth(440)
+        input_panel.setMinimumHeight(520)
+        result_box.setMinimumHeight(370)
+        self.etc_workspace = AdaptiveWorkspace(input_panel, result_box,
+                                               threshold=1040, wide_height=650, compact_height=1200)
+        self.etc_splitter = self.etc_workspace.splitter
+        root.addWidget(self.etc_workspace, 1)
+        if not embedded:
+            close_btn = QPushButton("Close")
+            close_btn.clicked.connect(self.close)
+            root.addWidget(close_btn, alignment=Qt.AlignRight)
 
         self.refresh_planner_targets(
             preferred_row=getattr(self.parent_window, "_selected_row", None)
@@ -360,11 +388,32 @@ class ExposureCalculatorDialog(QDialog):
         self._sync_source_geometry_controls()
         self._sync_peak_counts_control()
         self._set_technical_columns(False)
+        for control in inputs.findChildren(QDoubleSpinBox):
+            control.valueChanged.connect(self._mark_results_stale)
+        for control in inputs.findChildren(QComboBox):
+            if control is not self.etc_target_selector:
+                control.currentIndexChanged.connect(self._mark_results_stale)
+        for control in inputs.findChildren(QCheckBox):
+            control.toggled.connect(self._mark_results_stale)
+        self.etc_target_name.textChanged.connect(self._mark_results_stale)
+        self.etc_tabs.currentChanged.connect(self._mark_results_stale)
         configure_interactive_widgets(self)
+        if self._embedded:
+            for button in self.findChildren(QPushButton):
+                button.setAutoDefault(False)
+                button.setDefault(False)
         if self._magnitude_is_user_valid:
             self.calculate()
         else:
             self._show_magnitude_required()
+
+    def _mark_results_stale(self, *_):
+        if self._results:
+            self._results = []
+            self.etc_table.setRowCount(0)
+            self.etc_summary.setText("Inputs changed. Calculate to refresh the exposure plan.")
+            self.etc_highlights.setText("No current exposure results.")
+            self.etc_btn_copy.setEnabled(False)
 
     def _size_for_available_screen(self, parent):
         fit_window_to_screen(self, 1080, 760, min_w=680, min_h=500)
@@ -617,6 +666,8 @@ class ExposureCalculatorDialog(QDialog):
         enabled = bool(self.etc_use_color.isChecked())
         self.etc_color_mag.setEnabled(enabled)
         self.etc_color_band.setEnabled(enabled)
+        self.etc_color_mag.setVisible(enabled)
+        self.etc_color_band.setVisible(enabled)
 
     def _sync_source_geometry_controls(self):
         extended = self.etc_source_geometry.currentData() == "extended"
@@ -735,12 +786,14 @@ class ExposureCalculatorDialog(QDialog):
 
         self.etc_btn_lookup_mag.setEnabled(False)
         self.etc_btn_lookup_mag.setText("Looking up…")
+        self._photometry_revision += 1
+        revision = self._photometry_revision
         worker = PhotometryWorker(name)
         self._photometry_workers.add(worker)
 
         def _finish(value):
             try:
-                if getattr(self, "_closing_after_work", False) or self.etc_target_name.text().strip() != name:
+                if getattr(self, "_closing_after_work", False) or self.etc_target_name.text().strip() != name or revision != self._photometry_revision:
                     return
                 mag = self._finite_float(value)
                 if mag is None:
@@ -769,7 +822,8 @@ class ExposureCalculatorDialog(QDialog):
         def _fail(message):
             self.etc_btn_lookup_mag.setEnabled(True)
             self.etc_btn_lookup_mag.setText("Look Up V")
-            QMessageBox.warning(self, "Photometry lookup failed", message)
+            if revision == self._photometry_revision and not getattr(self, "_closing_after_work", False):
+                QMessageBox.warning(self, "Photometry lookup failed", message)
 
         def _cleanup():
             self._photometry_workers.discard(worker)
@@ -800,6 +854,7 @@ class ExposureCalculatorDialog(QDialog):
             return
         if self.etc_target_selector.count() <= 0:
             return
+        self._photometry_revision += 1
         blocker = QSignalBlocker(self.etc_target_selector)
         try:
             self.etc_target_selector.setCurrentIndex(0)
@@ -827,6 +882,7 @@ class ExposureCalculatorDialog(QDialog):
         current_key = self.etc_target_selector.currentData()
         preferred_key = self._plan_row_key(preferred_row) if preferred_row is not None else None
         desired_key = preferred_key or current_key
+        selected_row = None
 
         blocker = QSignalBlocker(self.etc_target_selector)
         try:
@@ -839,6 +895,8 @@ class ExposureCalculatorDialog(QDialog):
                 self.etc_target_selector.setToolTip(
                     "No planner target is required. Enter any target manually below."
                 )
+                if current_key is not None:
+                    self._mark_results_stale()
                 return
 
             selected_combo_index = 0
@@ -859,10 +917,25 @@ class ExposureCalculatorDialog(QDialog):
                 )
                 if desired_key and key == desired_key:
                     selected_combo_index = self.etc_target_selector.count() - 1
+                    selected_row = row
 
+            if selected_row is None and desired_key:
+                # Coordinates may have been resolved since the last plan. Only
+                # reuse a unique name match; never guess between duplicates.
+                matches = [(i, row) for i, row in enumerate(plan) if self._plan_row_key(row)[0] == desired_key[0]]
+                if len(matches) == 1:
+                    selected_combo_index, selected_row = matches[0][0] + 1, matches[0][1]
             self.etc_target_selector.setCurrentIndex(selected_combo_index)
         finally:
             del blocker
+        if selected_row is None and current_key is not None:
+            self._mark_results_stale()
+        if selected_row is not None:
+            mag = self._finite_float(selected_row.vmag)
+            if (self.etc_target_name.text() != selected_row.name or
+                (mag is not None and (not self._magnitude_is_user_valid or abs(self.etc_ref_mag.value()-mag) > .0005)) or
+                (mag is None and self._magnitude_is_user_valid)):
+                self.set_target(selected_row.name, selected_row.vmag, planner_row=selected_row)
 
     def _row_for_selector_key(self, key):
         if not key:
@@ -918,9 +991,11 @@ class ExposureCalculatorDialog(QDialog):
             )
 
     def set_target(self, name: str = "", vmag=None, planner_row=None):
+        self._photometry_revision += 1
+        self._mark_results_stale()
         self._updating_target_fields = True
         try:
-            if name:
+            if name or planner_row is not None:
                 self.etc_target_name.setText(str(name))
             mag = self._finite_float(vmag)
             if mag is not None:
@@ -929,6 +1004,7 @@ class ExposureCalculatorDialog(QDialog):
                 self._magnitude_is_user_valid = True
             elif planner_row is not None:
                 self._magnitude_is_user_valid = False
+                self.etc_ref_mag.setValue(self.etc_ref_mag.minimum())
                 self._show_magnitude_required()
             self._select_planner_target(row=planner_row, name=name)
         finally:
@@ -1158,6 +1234,7 @@ class ExposureCalculatorDialog(QDialog):
             self._populate_results()
             self.etc_btn_copy.setEnabled(True)
         except Exception as exc:
+            self._mark_results_stale()
             QMessageBox.critical(self, "Exposure calculation failed", str(exc))
 
     def _populate_results(self):
@@ -1218,6 +1295,10 @@ class ExposureCalculatorDialog(QDialog):
                     item.setToolTip(str(value))
                 self.etc_table.setItem(r, c, item)
         self.etc_table.resizeRowsToContents()
+
+    def reject(self):
+        if not self._embedded:
+            super().reject()
 
     def closeEvent(self, event):
         if defer_close(self, event, list(self._photometry_workers)):

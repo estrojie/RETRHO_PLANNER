@@ -1170,13 +1170,13 @@ def _enrich_candidate_identifiers(candidate: Dict[str, Any]) -> Dict[str, Any]:
 def placeholder_figure(message: str, figsize=(7.8, 4.9)) -> plt.Figure:
     """Dark themed placeholder used before a plot/finder chart exists."""
     fig = Figure(figsize=figsize)
-    fig.patch.set_facecolor("#111318")
+    fig.patch.set_facecolor("#111720")
     ax = fig.add_subplot(111)
-    ax.set_facecolor("#111318")
+    ax.set_facecolor("#111720")
     ax.text(
         0.5, 0.5, str(message),
         ha="center", va="center",
-        color="#9aa4b2", fontsize=11,
+        color="#9aa4b2", fontsize=10, wrap=True,
         transform=ax.transAxes,
     )
     ax.set_xticks([])

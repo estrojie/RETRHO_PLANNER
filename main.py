@@ -35,7 +35,7 @@ if __name__ == "__main__":
         # controls without entering the event loop or making network requests.
         if (
             not hasattr(w, "btn_plan")
-            or not hasattr(w, "btn_ephemeris")
+            or w.workspace.count() != 4
             or not hasattr(w, "open_ephemeris_generator")
             or not hasattr(w, "btn_update_finders")
             or not hasattr(w, "action_auto_updates")
@@ -43,7 +43,7 @@ if __name__ == "__main__":
             raise RuntimeError("Main-window UI self-test failed.")
 
         window_color = app.palette().color(QPalette.Window)
-        if window_color.name().lower() != "#181a1f":
+        if window_color.name().lower() != "#111720":
             raise RuntimeError(
                 "Dark application fallback palette was not applied: "
                 f"{window_color.name()}"
@@ -52,8 +52,8 @@ if __name__ == "__main__":
         w.show()
         app.processEvents()
 
-        etc = ExposureCalculatorDialog(w)
-        etc.show()
+        etc = w._exposure_dialog
+        w.workspace.setCurrentIndex(2)
         app.processEvents()
 
         if not etc.etc_target_selector.isEnabled():
@@ -62,8 +62,8 @@ if __name__ == "__main__":
             raise RuntimeError("Manual ETC target mode is missing.")
         if etc.etc_snr.buttonSymbols() != QAbstractSpinBox.UpDownArrows:
             raise RuntimeError("Spin-box arrow controls are not enabled.")
-        if not (etc.windowFlags() & Qt.WindowMaximizeButtonHint):
-            raise RuntimeError("Exposure calculator maximize control is missing.")
+        if etc.isWindow() or w.workspace.widget(2) is not etc:
+            raise RuntimeError("Exposure calculator is not embedded.")
 
         def _check_visible_control_geometry(root):
             # Hidden tab-page widgets often retain Qt's tiny default geometry
@@ -119,22 +119,8 @@ if __name__ == "__main__":
             tabs.setCurrentIndex(original)
         _check_visible_control_geometry(etc)
 
-        etc.close()
-
-        eph = EphemerisDialog(
-            w,
-            site=core.get_site_config(),
-            planning_date=core.get_planning_date(),
-            min_alt_deg=float(w.in_min_alt.value()),
-            max_alt_deg=float(w.in_max_alt.value()),
-            finder_fov_w_arcmin=int(w.in_fov2.value()),
-            finder_fov_h_arcmin=int(w.in_fov2_h.value()),
-            finder_mode=w.in_survey.currentText(),
-            finder_roll_deg=float(w.in_roll.value()),
-            finder_flip_horizontal=w.in_flip_horizontal.isChecked(),
-            finder_flip_vertical=w.in_flip_vertical.isChecked(),
-        )
-        eph.show()
+        eph = w._ephemeris_dialog
+        w.workspace.setCurrentIndex(1)
         app.processEvents()
         if (
             not hasattr(eph, "copy_table_btn")
@@ -154,9 +140,8 @@ if __name__ == "__main__":
             raise RuntimeError(
                 "Ephemeris result actions should be disabled before a query."
             )
-        if not (eph.windowFlags() & Qt.WindowMaximizeButtonHint):
-            raise RuntimeError("Ephemeris maximize control is missing.")
-        eph.close()
+        if eph.isWindow() or w.workspace.widget(1) is not eph:
+            raise RuntimeError("Ephemeris is not embedded.")
 
         if w._sky_workers or w._update_workers:
             raise RuntimeError(
