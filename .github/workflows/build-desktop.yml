@@ -104,7 +104,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          # macOS 14 hosted runners are no longer available.
+          - runner: macos-15
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
