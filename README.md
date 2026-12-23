@@ -67,3 +67,39 @@ For the offline Qt smoke test, set `QT_QPA_PLATFORM=offscreen` and `RHO_PLANNER_
 The redesign deliberately does not recalibrate the exposure calculator or change
 the scientific observing constraints without review. Live remote-service checks
 and native-platform package tests should be completed before tagging v2.0.0.
+
+## RHO exposure calibration
+
+**Advanced RHO settings** opens a separate resizable window. Edit detector gain,
+read noise, dark current and bias independently for each binning. Sky rates are
+dark-subtracted ADU/s per 3×3 output pixel. Set a sky rate to −1 for theoretical
+sky. Conditions control the three Quick presets and the point-source peak
+multiplier. Instrument controls include pixel scale, aperture, obstruction,
+throughput, ADC, full well, safety fraction and shutter limits. Save applies the
+profile locally and invalidates old results. Cancel discards edits. Restore
+Defaults resets all four pages when followed by Save. The Advanced input tab
+also supports temporary custom equipment with theoretical sky and zero bias.
+
+The RHO profile uses February and November 2026 calibration frames near 0 °C.
+3×3 defaults are 0.375 e⁻/ADU, 16.8 e⁻ read noise, 0.26 e⁻/s per output pixel
+and 1328 ADU bias. 1×1 is preliminary. 2×2 retains legacy estimates with unknown
+bias set to zero. Measure the bias before using 2×2 test scaling. Background
+rates for g/r/i are 3.02/4.72/2.05 ADU/s. z and narrowband measurements are
+provisional, H-beta and other binning use theoretical sky. These rates describe
+the sampled fields, including diffuse light. Throughput and extinction remain
+modeled. The default peak multiplier is unity pending independent calibration.
+
+Choose an observing time for a resolved planner target to calculate airmass
+from its altitude on the applied local night. Times are spaced five minutes
+apart. Enter delivered FWHM in arcseconds or binned pixels to override mode
+defaults. Select a result row for background (including bias), net source peak,
+margin to the configured safety threshold and stacked S/N. Good, typical and
+poor totals vary image width at fixed airmass, not statistical confidence bounds.
+Raw peak targets include the pedestal. Noise excludes that fixed offset.
+
+**RHO test exposure** works without a magnitude. Select binning in the main
+calculator, then enter an unsaturated raw peak and local raw background from
+the same frame. Under stable, linear conditions the nominal time is the trial
+time multiplied by (desired raw peak − bias)/(trial raw peak − bias).
+The tool respects configured shutter and safety limits. Repeat after focus,
+target, filter, binning or transparency changes. This estimates a peak only.

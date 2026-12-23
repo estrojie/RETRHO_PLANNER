@@ -1594,6 +1594,14 @@ class ExposureCalculatorConfig:
     max_narrowband_subexposure_s: float = 900.0
     minimum_practical_exposure_s: float = 0.10
     desired_peak_counts_adu: Optional[float] = 40000.0
+    bias_adu: float = 0.
+    sky_adu_s_pix: Optional[Dict[str, float]] = None
+    peak_multiplier: float = 1.
+
+    def safe_raw_peak(self):
+        capacity = self.full_well_e * self.binning_factor**2 / self.gain_e_per_adu
+        return min(self.adc_max_adu * self.saturation_fraction,
+                   self.bias_adu + capacity * self.saturation_fraction)
 
 
 @dataclass
@@ -1857,6 +1865,12 @@ def calculate_exposure_times(
         raise ValueError("Camera ADC maximum must be positive.")
     if int(config.binning_factor) < 1:
         raise ValueError("Binning factor must be at least 1.")
+    if not 0 <= config.bias_adu < config.safe_raw_peak() or not 0 < config.saturation_fraction <= 1:
+        raise ValueError("Bias must be below the safe detector limit.")
+    if config.desired_peak_counts_adu is not None and not config.desired_peak_counts_adu > config.bias_adu:
+        raise ValueError("Raw peak target must exceed the bias level.")
+    if not 0 < config.peak_multiplier <= 2:
+        raise ValueError("Invalid peak multiplier.")
     if target.peak_line_factor <= 0.0:
         raise ValueError("Peak/mean line-brightness factor must be positive.")
     if (config.desired_peak_counts_adu is not None
@@ -1958,6 +1972,11 @@ def calculate_exposure_times(
             spec.sky_ab_mag_arcsec2, spec.central_nm, spec.width_nm
         )
         sky_rate_e_s_arcsec2 = sky_photons_arcsec2 * collecting_area_m2 * throughput
+        empirical = (config.sky_adu_s_pix or {}).get(name)
+        if empirical is not None:
+            if not np.isfinite(empirical) or empirical < 0:
+                raise ValueError("Invalid detector background rate.")
+            sky_rate_e_s_arcsec2 = empirical * config.gain_e_per_adu / p**2
         sky_rate_e_s = sky_rate_e_s_arcsec2 * aperture_area_arcsec2
         dark_rate_e_s = max(0.0, float(config.dark_current_e_s_pix)) * n_pix
         background_rate_e_s = sky_rate_e_s + dark_rate_e_s
@@ -2011,24 +2030,12 @@ def calculate_exposure_times(
             )
         else:
             peak_rate_e_s = (
-                total_source_e_s * peak_fraction
+                total_source_e_s * min(1., peak_fraction * config.peak_multiplier)
                 + sky_rate_e_s_arcsec2 * p**2
                 + max(0.0, float(config.dark_current_e_s_pix))
             )
-        binning_charge_factor = float(max(1, int(config.binning_factor)) ** 2)
-        usable_well_e = max(
-            1.0,
-            float(config.full_well_e)
-            * binning_charge_factor
-            * float(config.saturation_fraction),
-        )
-        usable_adc_e = max(
-            1.0,
-            float(config.adc_max_adu)
-            * float(config.gain_e_per_adu)
-            * float(config.saturation_fraction),
-        )
-        usable_signal_e = min(usable_well_e, usable_adc_e)
+        safe_peak_adu = config.safe_raw_peak()
+        usable_signal_e = (safe_peak_adu - config.bias_adu) * config.gain_e_per_adu
         saturation_s = (
             usable_signal_e / peak_rate_e_s
             if peak_rate_e_s > 0
@@ -2045,7 +2052,7 @@ def calculate_exposure_times(
             else float(config.desired_peak_counts_adu)
         )
         count_target_s = (
-            desired_counts * gain / peak_rate_e_s
+            (desired_counts - config.bias_adu) * gain / peak_rate_e_s
             if desired_counts is not None and peak_rate_e_s > 0.0
             else float("inf")
         )
@@ -2086,8 +2093,17 @@ def calculate_exposure_times(
             else:
                 suggested_sub_s = total_time_s / suggested_n
 
+        if np.isfinite(suggested_sub_s) and suggested_sub_s < config.minimum_practical_exposure_s:
+            if min(saturation_s, configured_max) < config.minimum_practical_exposure_s:
+                suggested_n = 0
+                suggested_sub_s = total_time_s = float("inf")
+            else:
+                suggested_sub_s = config.minimum_practical_exposure_s
+                suggested_n = _required_exposures_for_snr(
+                    source_rate_e_s, background_rate_e_s, read_variance_e2, suggested_sub_s, target.target_snr)
+                total_time_s = suggested_n * suggested_sub_s
         predicted_peak_counts_adu = (
-            peak_rate_e_s * suggested_sub_s / gain
+            config.bias_adu + peak_rate_e_s * suggested_sub_s / gain
             if np.isfinite(suggested_sub_s) and gain > 0.0
             else float("inf")
         )
@@ -2096,7 +2112,12 @@ def calculate_exposure_times(
             suggested_sub_s, suggested_n,
         )
 
+        background_adu = config.bias_adu + (sky_rate_e_s_arcsec2 * p**2 + config.dark_current_e_s_pix) * suggested_sub_s / gain if suggested_n else float("nan")
         notes: List[str] = []
+        if not suggested_n:
+            notes.append("No feasible sequence within shutter and safety limits")
+        elif count_target_s < config.minimum_practical_exposure_s:
+            notes.append("Shutter minimum exceeds requested peak")
         if is_extended:
             notes.append(
                 f"surface brightness over {aperture_area_arcsec2:.1f} arcsec^2"
@@ -2120,7 +2141,6 @@ def calculate_exposure_times(
             else:
                 notes.append("integrated line flux included")
         if desired_counts is not None:
-            safe_peak_adu = usable_signal_e / gain
             if desired_counts > float(config.adc_max_adu):
                 notes.append("desired counts exceed configured ADC maximum")
             if desired_counts > safe_peak_adu:
@@ -2128,7 +2148,7 @@ def calculate_exposure_times(
             elif count_target_s > configured_max:
                 notes.append("maximum subexposure prevents reaching desired counts")
             elif np.isfinite(count_target_s) and np.isfinite(suggested_sub_s):
-                if suggested_sub_s >= 0.98 * count_target_s:
+                if suggested_n and abs(suggested_sub_s - count_target_s) <= 0.02 * count_target_s:
                     notes.append("subexposure set by peak-count target")
         if saturation_s < float(config.minimum_practical_exposure_s):
             notes.append("saturates below practical shutter time")
@@ -2155,6 +2175,11 @@ def calculate_exposure_times(
             "desired_peak_counts_adu": desired_counts,
             "count_target_time_s": float(count_target_s),
             "predicted_peak_counts_adu": float(predicted_peak_counts_adu),
+            "background_adu": background_adu,
+            "net_peak_adu": predicted_peak_counts_adu - background_adu,
+            "headroom_adu": safe_peak_adu - predicted_peak_counts_adu,
+            "sky_model": "Theoretical" if empirical is None else (
+                "RHO profile" if name in ("g", "r", "i") else "Provisional profile"),
             "achieved_snr": float(achieved_snr),
             "notes": "; ".join(notes),
         })

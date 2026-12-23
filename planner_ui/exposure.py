@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import numpy as np
+from dataclasses import replace
+from zoneinfo import ZoneInfo
+from planner_ui.calibration import CalibrationDialog, TestFrameDialog, load_profile, DEFAULTS
+from rho_calibration import SKY, CONDITIONS
 
 
 from PySide6.QtCore    import (
@@ -25,37 +29,52 @@ from planner_ui.common import (fit_window_to_screen, configure_interactive_widge
 from planner_ui.workers import PhotometryWorker
 
 class ExposureCalculatorDialog(QDialog):
-    RHO_DEFAULTS = {
-        "aperture_m": 0.356,
-        "obstruction_pct": 0.0,
-        "throughput_pct": 40.0,
-        "physical_pixel_scale_arcsec": 0.54,
-        "read_noise_e": 9.3,
-        "gain_e_per_adu": 0.37,
-        "adc_max_adu": 65535.0,
-        "dark_current_e_s_physical_pix": 0.15,
-        "full_well_e": 25500.0,
-        "well_fraction_pct": 80.0,
-        "minimum_exposure_s": 0.10,
-    }
+    TECHNICAL_COLUMNS = (1, 2, 3, 4, 8, 10, 11, 12, 13, 14, 15, 16)
 
-    CONDITION_PRESETS = {
-        "good": ("Good", 7.0, 1.15),
-        "typical": ("Typical", 10.3, 1.30),
-        "poor": ("Poor", 14.0, 1.70),
-    }
+    def _defaults(self, b):
+        p = self.profile
+        return dict(aperture_m=p["aperture"], obstruction_pct=p["obstruction"],
+                    throughput_pct=p["efficiency"], physical_pixel_scale_arcsec=p["scale"],
+                    read_noise_e=p[f"read{b}"], gain_e_per_adu=p[f"gain{b}"],
+                    adc_max_adu=p["adc"], dark_current_e_s_physical_pix=p[f"dark{b}"]/b**2,
+                    full_well_e=p["well"], well_fraction_pct=p["safe"], minimum_exposure_s=p["minimum"])
 
-    TECHNICAL_COLUMNS = (1, 2, 3, 4)
+    def _edit_profile(self):
+        dialog = CalibrationDialog(self, self.profile)
+        if dialog.exec():
+            self.profile = dialog.profile
+            self._sync_profile_controls()
+            if self.etc_profile.currentData() == "rho":
+                self._apply_limits()
+            self._mark_results_stale()
+            self.etc_summary.setText("RHO settings saved. Calculate to update results.")
+
+    def _apply_limits(self):
+        for key, spin in (("minimum", self.etc_min_exp), ("broad", self.etc_max_broadband_sub),
+                          ("narrow", self.etc_max_narrowband_sub), ("typicalWidth", self.etc_seeing),
+                          ("typicalAir", self.etc_airmass)):
+            spin.setValue(self.profile[key])
+
+    def sync_night(self):
+        site = core.get_site_config()
+        self.epochs = core.planning_window_times(step_min=5)
+        self.epoch.clear()
+        self.epoch.addItem("Use mode airmass")
+        for stamp in self.epochs.to_datetime(timezone=ZoneInfo(site.timezone)):
+            self.epoch.addItem(stamp.strftime("%b %d  %H:%M %Z"))
+        self._mark_results_stale()
 
     def __init__(self, parent=None, target_name: str = "", target_vmag=None, *, embedded=False):
         super().__init__(parent, Qt.Widget if embedded else Qt.Dialog)
         self._embedded = embedded
+        self.profile = load_profile()
         self.parent_window = parent
         self._results = []
         self._updating_target_fields = False
         self._magnitude_is_user_valid = False
         self._photometry_workers: set = set()
         self._photometry_revision = 0
+        self._manual_photometry = False
         self.setWindowTitle("RHO Exposure Time Calculator")
         if not embedded:
             self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
@@ -66,17 +85,20 @@ class ExposureCalculatorDialog(QDialog):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
-        intro = QLabel(
-            "Choose the target, input magnitude/band, desired S/N, and optional "
-            "peak-count target. Quick mode uses RHO defaults; Advanced exposes "
-            "instrument and observing assumptions."
-        )
-        intro.setWordWrap(True)
+        tools = QHBoxLayout()
+        settings = QPushButton("Advanced RHO settings…")
+        settings.clicked.connect(self._edit_profile)
+        test = QPushButton("RHO test exposure…")
+        test.clicked.connect(lambda: TestFrameDialog(self, self.profile, self.etc_binning.currentData()).exec())
+        tools.addWidget(settings)
+        tools.addWidget(test)
+        tools.addStretch()
+        root.addLayout(tools)
         inputs = QWidget()
         input_l = QVBoxLayout(inputs)
         input_l.setContentsMargins(0, 0, 0, 0)
         input_l.setSpacing(8)
-        input_l.addWidget(intro)
+
 
         target_box = QGroupBox("Target and Camera Setup")
         target_grid = QGridLayout(target_box)
@@ -98,7 +120,7 @@ class ExposureCalculatorDialog(QDialog):
         self._populate_reference_bands()
         self._set_reference_band("Johnson V")
         self.etc_ref_band.currentIndexChanged.connect(
-            lambda _index: self._mark_manual_target()
+            lambda _index: self._mark_photometry_override()
         )
 
         self.etc_use_color = QCheckBox("Use optional color")
@@ -302,6 +324,21 @@ class ExposureCalculatorDialog(QDialog):
         color_l.setDirection(QVBoxLayout.TopToBottom)
         peak_sb_l.setDirection(QVBoxLayout.TopToBottom)
         input_l.addWidget(target_box)
+        self.epoch = QComboBox()
+        self.epoch.setToolTip("Uses the selected planner target and applied local observing night.")
+        self.sync_night()
+        target_grid.addWidget(QLabel("Observing time"), len(entries), 0)
+        target_grid.addWidget(self.epoch, len(entries), 1)
+        self.width_mode = QComboBox()
+        self.width_mode.addItems(["Use mode FWHM", "Measured (arcsec)", "Measured (binned pixels)"])
+        self.width_input = self._dspin(.01, 500, 10.6, 3)
+        self.width_input.setEnabled(False)
+        self.width_mode.currentIndexChanged.connect(lambda index: self.width_input.setEnabled(index > 0))
+        width_row = QHBoxLayout()
+        width_row.addWidget(self.width_mode)
+        width_row.addWidget(self.width_input)
+        target_grid.addWidget(QLabel("Image width"), len(entries)+1, 0)
+        target_grid.addLayout(width_row, len(entries)+1, 1)
 
         self.etc_tabs = QTabWidget()
         self.etc_tabs.addTab(self._build_simple_page(), "Quick")
@@ -332,12 +369,14 @@ class ExposureCalculatorDialog(QDialog):
         )
         result_l.addWidget(self.etc_highlights)
 
-        self.etc_table = QTableWidget(0, 10)
-        self.etc_table.setMinimumHeight(250)
+        self.etc_table = QTableWidget(0, 17)
+        self.etc_table.setMinimumHeight(135)
+        self.etc_table.verticalHeader().hide()
         self.etc_table.setHorizontalHeaderLabels([
             "Filter", "Bandpass", "Est. mag (AB)", "Source rate", "Sky rate",
-            "Total time", "Suggested sequence", "Peak counts",
-            "Saturation limit", "Notes",
+            "Total time", "Sequence", "Raw peak",
+            "Safe time", "Notes", "Net peak", "Background", "Safe margin", "Sky model",
+            "Good total", "Typical total", "Poor total",
         ])
         self.etc_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.etc_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -346,12 +385,17 @@ class ExposureCalculatorDialog(QDialog):
         self.etc_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         hdr = self.etc_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        for col in (1, 2, 3, 4, 5, 6, 7, 8):
+        for col in range(1, 17):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(9, QHeaderView.Interactive)
-        self.etc_table.setColumnWidth(9, 300)
+        self.etc_table.setColumnWidth(9, 205)
+        hdr.moveSection(9, 16)
+        self.detail = QLabel("Select a filter for counts and observing scenarios.")
+        self.detail.setWordWrap(True)
+        self.etc_table.currentCellChanged.connect(self._show_detail)
         result_l.addWidget(self.etc_table, 1)
-        self.etc_btn_calculate = QPushButton("Calculate Exposure Plan")
+        result_l.addWidget(self.detail)
+        self.etc_btn_calculate = QPushButton("Calculate")
         self.etc_btn_calculate.setIcon(std_icon(self, "SP_MediaPlay"))
         self.etc_btn_calculate.clicked.connect(self.calculate)
         style_primary_button(self.etc_btn_calculate)
@@ -365,13 +409,18 @@ class ExposureCalculatorDialog(QDialog):
         input_panel_l = QVBoxLayout(input_panel)
         input_panel_l.setContentsMargins(0, 0, 0, 0)
         input_panel_l.addWidget(self._scrollable(inputs), 1)
-        input_panel_l.addWidget(self.etc_btn_calculate)
+        tools.addWidget(self.etc_btn_calculate)
         input_panel.setMinimumWidth(440)
-        input_panel.setMinimumHeight(520)
+        input_panel.setMinimumHeight(350)
         result_box.setMinimumHeight(370)
         self.etc_workspace = AdaptiveWorkspace(input_panel, result_box,
-                                               threshold=1040, wide_height=650, compact_height=1200)
+                                               threshold=1040, wide_height=420, compact_height=1080)
         self.etc_splitter = self.etc_workspace.splitter
+        back = QPushButton("Inputs ↑")
+        back.clicked.connect(lambda: self.etc_workspace.verticalScrollBar().setValue(0))
+        tools.insertWidget(2, back)
+        self.etc_workspace.verticalScrollBar().rangeChanged.connect(lambda low, high: back.setVisible(high > low))
+        back.hide()
         root.addWidget(self.etc_workspace, 1)
         if not embedded:
             close_btn = QPushButton("Close")
@@ -383,6 +432,9 @@ class ExposureCalculatorDialog(QDialog):
         )
         self.set_target(target_name, target_vmag)
         self._sync_profile_controls()
+        self.etc_binning.currentIndexChanged.connect(self._sync_profile_controls)
+        self._apply_limits()
+        self.etc_profile.currentIndexChanged.connect(lambda: self._apply_limits() if self.etc_profile.currentData() == "rho" else None)
         self._sync_spectrum_controls()
         self._sync_optional_color_controls()
         self._sync_source_geometry_controls()
@@ -397,6 +449,7 @@ class ExposureCalculatorDialog(QDialog):
             control.toggled.connect(self._mark_results_stale)
         self.etc_target_name.textChanged.connect(self._mark_results_stale)
         self.etc_tabs.currentChanged.connect(self._mark_results_stale)
+        self.etc_target_selector.currentIndexChanged.connect(self._mark_results_stale)
         configure_interactive_widgets(self)
         if self._embedded:
             for button in self.findChildren(QPushButton):
@@ -411,6 +464,7 @@ class ExposureCalculatorDialog(QDialog):
         if self._results:
             self._results = []
             self.etc_table.setRowCount(0)
+            self.detail.clear()
             self.etc_summary.setText("Inputs changed. Calculate to refresh the exposure plan.")
             self.etc_highlights.setText("No current exposure results.")
             self.etc_btn_copy.setEnabled(False)
@@ -455,7 +509,8 @@ class ExposureCalculatorDialog(QDialog):
         self.etc_source_type.addItem("Flat continuum / galaxy / nebula", "nebula")
 
         self.etc_conditions = QComboBox()
-        for key, (label, _fwhm, _airmass) in self.CONDITION_PRESETS.items():
+        for key in CONDITIONS:
+            label = key.title()
             self.etc_conditions.addItem(label, key)
         self.etc_conditions.setCurrentIndex(1)
 
@@ -492,14 +547,14 @@ class ExposureCalculatorDialog(QDialog):
         self.etc_profile.addItem("Custom telescope / camera", "custom")
         self.etc_profile.currentIndexChanged.connect(self._sync_profile_controls)
 
-        d = self.RHO_DEFAULTS
+        d = self._defaults(self.etc_binning.currentData())
         self.etc_aperture = self._dspin(0.05, 20.0, d["aperture_m"], 3, " m")
         self.etc_obstruction = self._dspin(0.0, 90.0, d["obstruction_pct"], 1, " %")
         self.etc_throughput = self._dspin(0.1, 100.0, d["throughput_pct"], 1, " %")
         self.etc_physical_pixel_scale = self._dspin(
             0.01, 10.0, d["physical_pixel_scale_arcsec"], 3, " arcsec/physical pix")
         self.etc_read_noise = self._dspin(0.0, 100.0, d["read_noise_e"], 2, " e-/read")
-        self.etc_gain = self._dspin(0.001, 100.0, d["gain_e_per_adu"], 3, " e-/ADU")
+        self.etc_gain = self._dspin(0.001, 100.0, d["gain_e_per_adu"], 4, " e-/ADU")
         self.etc_adc_max = self._dspin(255.0, 1.0e9, d["adc_max_adu"], 0, " ADU")
         self.etc_dark = self._dspin(
             0.0, 100.0, d["dark_current_e_s_physical_pix"], 4, " e-/s/physical pix")
@@ -715,7 +770,7 @@ class ExposureCalculatorDialog(QDialog):
             self.etc_adc_max, self.etc_dark, self.etc_full_well, self.etc_well_fraction,
         )
         if not is_custom:
-            d = self.RHO_DEFAULTS
+            d = self._defaults(self.etc_binning.currentData())
             values = (
                 d["aperture_m"], d["obstruction_pct"], d["throughput_pct"],
                 d["physical_pixel_scale_arcsec"], d["read_noise_e"],
@@ -809,11 +864,12 @@ class ExposureCalculatorDialog(QDialog):
                     self.etc_ref_mag.setValue(mag)
                     self._set_reference_band("Johnson V")
                     self._magnitude_is_user_valid = True
+                    self._manual_photometry = True
                 finally:
                     self._updating_target_fields = False
                 self.etc_summary.setText(
                     f"Loaded Johnson V = {mag:.3f} mag for {name}. "
-                    "Press Calculate Exposure Plan."
+                    "Press Calculate."
                 )
             finally:
                 self.etc_btn_lookup_mag.setEnabled(True)
@@ -836,12 +892,19 @@ class ExposureCalculatorDialog(QDialog):
 
     def _on_manual_magnitude_changed(self, _value):
         if not self._updating_target_fields:
-            self._magnitude_is_user_valid = True
-        self._mark_manual_target()
+            self._magnitude_is_user_valid = _value > self.etc_ref_mag.minimum()
+        self._mark_photometry_override()
+
+    def _mark_photometry_override(self):
+        # A manually supplied magnitude does not change a planned sky position.
+        if not self._updating_target_fields:
+            self._manual_photometry = True
+            self._photometry_revision += 1
 
     def _show_magnitude_required(self):
         self._results = []
         self.etc_table.setRowCount(0)
+        self.detail.clear()
         self.etc_summary.setText(
             "Enter a catalogue magnitude and choose its input band to calculate exposures."
         )
@@ -860,6 +923,7 @@ class ExposureCalculatorDialog(QDialog):
             self.etc_target_selector.setCurrentIndex(0)
         finally:
             del blocker
+        self.epoch.setCurrentIndex(0)
         self.etc_target_selector.setToolTip(
             "Manual / unplanned target mode. Enter any object name, magnitude, and band."
         )
@@ -930,7 +994,7 @@ class ExposureCalculatorDialog(QDialog):
             del blocker
         if selected_row is None and current_key is not None:
             self._mark_results_stale()
-        if selected_row is not None:
+        if selected_row is not None and not (self._manual_photometry and current_key == desired_key):
             mag = self._finite_float(selected_row.vmag)
             if (self.etc_target_name.text() != selected_row.name or
                 (mag is not None and (not self._magnitude_is_user_valid or abs(self.etc_ref_mag.value()-mag) > .0005)) or
@@ -971,6 +1035,7 @@ class ExposureCalculatorDialog(QDialog):
         key = self.etc_target_selector.currentData()
         row = self._row_for_selector_key(key)
         if row is None:
+            self.epoch.setCurrentIndex(0)
             self.etc_target_selector.setToolTip(
                 "Manual / unplanned target mode. Enter any object name, magnitude, and band."
             )
@@ -992,6 +1057,7 @@ class ExposureCalculatorDialog(QDialog):
 
     def set_target(self, name: str = "", vmag=None, planner_row=None):
         self._photometry_revision += 1
+        self._manual_photometry = False
         self._mark_results_stale()
         self._updating_target_fields = True
         try:
@@ -1012,7 +1078,7 @@ class ExposureCalculatorDialog(QDialog):
 
     def _simple_values(self):
         cond_key = str(self.etc_conditions.currentData() or "typical")
-        _cond_label, fwhm, airmass = self.CONDITION_PRESETS[cond_key]
+        fwhm, airmass = self.profile[cond_key+"Width"], self.profile[cond_key+"Air"]
         source_type = str(self.etc_source_type.currentData() or "star")
         return source_type, float(self.etc_snr.value()), float(fwhm), float(airmass)
 
@@ -1027,7 +1093,7 @@ class ExposureCalculatorDialog(QDialog):
 
         if simple_mode:
             source_type, snr, seeing, airmass = self._simple_values()
-            d = self.RHO_DEFAULTS
+            d = self._defaults(self.etc_binning.currentData())
             aperture_m = d["aperture_m"]
             obstruction = d["obstruction_pct"] / 100.0
             throughput = d["throughput_pct"] / 100.0
@@ -1040,8 +1106,8 @@ class ExposureCalculatorDialog(QDialog):
             well_fraction = d["well_fraction_pct"] / 100.0
             min_exp = d["minimum_exposure_s"]
             ap_radius = 1.5
-            max_broadband = 300.0
-            max_narrowband = 900.0
+            max_broadband = self.profile["broad"]
+            max_narrowband = self.profile["narrow"]
             spectrum_model = "blackbody" if source_type == "star" else "flat_fnu"
             temperature = 5800.0
             line_fluxes = {name: 0.0 for name in ("H-alpha", "H-beta", "OIII", "SII")}
@@ -1096,7 +1162,36 @@ class ExposureCalculatorDialog(QDialog):
         pixel_scale = physical_scale * binning
         dark_binned = dark_physical * (binning ** 2)
 
+        rho = simple_mode or self.etc_profile.currentData() == "rho"
+        if self.width_mode.currentIndex():
+            seeing = self.width_input.value() * (pixel_scale if self.width_mode.currentIndex() == 2 else 1.)
+        if self.epoch.currentIndex() > 0:
+            row = self._row_for_selector_key(self.etc_target_selector.currentData())
+            if row is None or not row.ra or not row.dec:
+                raise ValueError("Select a resolved planner target to use an observing time.")
+            coord = core.parse_radec(row.ra, row.dec)
+            altitude = core.get_observer().altaz(self.epochs[self.epoch.currentIndex()-1], coord).alt.deg
+            if not np.isfinite(altitude) or altitude <= 0:
+                raise ValueError("Target is below the horizon at this time.")
+            airmass = 1 / np.sin(np.deg2rad(altitude))
+            if not getattr(self.parent_window, "_applied_min_alt", 0) <= altitude <= getattr(self.parent_window, "_applied_max_alt", 90):
+                mode_desc += " · Outside altitude limits"
+        if rho:
+            # Use the saved precision rather than rounded, read-only display values.
+            gain = self.profile[f"gain{binning}"]
+            read_noise = self.profile[f"read{binning}"]
+            dark_binned = self.profile[f"dark{binning}"]
+            mode_desc += " · RHO" + (" (edited)" if self.profile != DEFAULTS else "")
+            if binning != 3:
+                mode_desc += " · Provisional 1×1" if binning == 1 else " · Uncalibrated 2×2"
+        else:
+            mode_desc += " · Custom (zero bias)"
+        mode_desc += f" · FWHM {seeing:.2f}″ · X {airmass:.2f}"
         cfg = core.ExposureCalculatorConfig(
+            bias_adu=self.profile[f"bias{binning}"] if rho else 0.,
+            sky_adu_s_pix={k: self.profile["sky"+k] for k in SKY if self.profile["sky"+k] >= 0}
+                          if rho and binning == 3 else None,
+            peak_multiplier=self.profile["peak"] if rho else 1.,
             aperture_m=aperture_m,
             central_obstruction_fraction=obstruction,
             base_system_throughput=throughput,
@@ -1187,6 +1282,11 @@ class ExposureCalculatorDialog(QDialog):
         try:
             cfg, target, mode_desc = self._build_calculation_inputs()
             self._results = core.calculate_exposure_times(cfg, target)
+            for mode in CONDITIONS:
+                # Compare delivered image widths at the same airmass and signal target.
+                scenario = replace(cfg, seeing_fwhm_arcsec=self.profile[mode+"Width"])
+                for result, sample in zip(self._results, core.calculate_exposure_times(scenario, target)):
+                    result[mode] = sample["total_time_s"]
             band = core.get_reference_magnitude_band(target.reference_band)
             count_text = (
                 f" · peak target: {cfg.desired_peak_counts_adu:,.0f} ADU"
@@ -1233,25 +1333,15 @@ class ExposureCalculatorDialog(QDialog):
             )
             self._populate_results()
             self.etc_btn_copy.setEnabled(True)
+            if self.etc_workspace._compact:
+                self.etc_workspace.verticalScrollBar().setValue(self.etc_workspace.splitter.widget(1).y())
         except Exception as exc:
             self._mark_results_stale()
             QMessageBox.critical(self, "Exposure calculation failed", str(exc))
 
     def _populate_results(self):
-        highlight_parts = []
-        for result in self._results:
-            n = int(result["suggested_n"])
-            sub = float(result["suggested_subexposure_s"])
-            if n > 0 and np.isfinite(sub):
-                highlight_parts.append(
-                    f'{result["filter"]}: {n} × {self._fmt_seconds(sub)}'
-                )
-        self.etc_highlights.setText(
-            "Recommended sequences — " + "  ·  ".join(highlight_parts)
-            if highlight_parts
-            else "No finite exposure sequence could be calculated."
-        )
-
+        self.etc_highlights.setText("Source throughput is modeled. Verify raw counts with a test frame.")
+        self.etc_table.setRowCount(0)
         self.etc_table.setRowCount(len(self._results))
         for r, result in enumerate(self._results):
             n = int(result["suggested_n"])
@@ -1268,6 +1358,11 @@ class ExposureCalculatorDialog(QDialog):
                 self._fmt_counts(result.get("predicted_peak_counts_adu", float("nan"))),
                 self._fmt_seconds(result["saturation_time_s"]),
                 result["notes"] or "",
+                self._fmt_counts(result["net_peak_adu"]),
+                self._fmt_counts(result["background_adu"]),
+                self._fmt_counts(result["headroom_adu"]),
+                result["sky_model"],
+                *(self._fmt_seconds(result[k]) for k in CONDITIONS),
             ]
             for c, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
@@ -1295,6 +1390,21 @@ class ExposureCalculatorDialog(QDialog):
                     item.setToolTip(str(value))
                 self.etc_table.setItem(r, c, item)
         self.etc_table.resizeRowsToContents()
+        self.etc_table.setCurrentCell(0, 0)
+        self._show_detail()
+
+    def _show_detail(self, *_):
+        index = self.etc_table.currentRow()
+        if not 0 <= index < len(self._results):
+            self.detail.clear()
+            return
+        row = self._results[index]
+        times = "  ·  ".join(f"{self.profile[k+'Width']:g}″ → {self._fmt_seconds(row[k])}" for k in CONDITIONS)
+        counts = (f"Net {row['net_peak_adu']:,.0f} + background {row['background_adu']:,.0f} ADU · "
+                  f"Safety margin {row['headroom_adu']:,.0f} ADU · S/N {row['achieved_snr']:.1f}"
+                  if row["suggested_n"] else "No usable exposure")
+        self.detail.setText(f"{row['filter']} · {row['sky_model']} sky · {counts}\n"
+                            f"Total at fixed airmass by FWHM · {times}\n{row['notes']}")
 
     def reject(self):
         if not self._embedded:

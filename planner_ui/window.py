@@ -95,19 +95,16 @@ class MainWindow(QMainWindow):
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(5)
 
         session = self._build_left_panel()
         targets = self._build_center_panel()
         altitude, finders = self._build_right_panel()
 
-        header = QHBoxLayout()
         title = QLabel("RETRHO Planner")
         title.setStyleSheet("font-size: 21px; font-weight: 650; color:#f3f5f7;")
-        header.addWidget(title)
-        header.addStretch(1)
-        layout.addLayout(header)
+        self.app_title = title
 
         strip = QWidget()
         strip.setObjectName("sessionStrip")
@@ -116,6 +113,7 @@ class MainWindow(QMainWindow):
         self.lbl_session = QLabel("")
         self.lbl_session.setWordWrap(True)
         self.lbl_session.setToolTip("Applied session. Cloud cover is current, not a forecast for the planning date.")
+        strip_l.addWidget(title)
         strip_l.addWidget(self.lbl_session, 1)
         edit_session = QPushButton("Edit session")
         edit_session.clicked.connect(lambda: self.workspace.setCurrentIndex(3))
@@ -901,6 +899,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "planner_page"):
+            self.app_title.setVisible(self.width() >= 990)
             self.planner_page.reflow()
             QTimer.singleShot(0, self._reflow_finders)
 
@@ -911,7 +910,7 @@ class MainWindow(QMainWindow):
         if self._finder_splitter.orientation() != orientation:
             self._finder_splitter.setOrientation(orientation)
             self._finder_splitter.setSizes([300, 300])
-        self.planner_page.set_content_heights(730 if wide else 960, 1390 if wide else 1650)
+        self.planner_page.set_content_heights(650 if wide else 900, 1350 if wide else 1600)
 
     def _set_plot_action_state(self, altitude: bool, fov1: bool, fov2: bool):
         self.btn_open_alt.setEnabled(bool(altitude))
@@ -1103,6 +1102,7 @@ class MainWindow(QMainWindow):
             self._applied_min_alt = float(self.in_min_alt.value())
             self._applied_max_alt = float(self.in_max_alt.value())
             self._sync_session_strip()
+            self._exposure_dialog.sync_night()
             self._ephemeris_dialog.update_session(core.get_site_config(), selected_date,
                                                   self._applied_min_alt, self._applied_max_alt)
             if not initial:

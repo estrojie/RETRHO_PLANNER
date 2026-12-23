@@ -58,10 +58,11 @@ class AdaptiveWorkspace(QScrollArea):
         self.splitter.setSizes([extent // 2, extent - extent // 2])
 
     def reflow(self):
-        compact = self.viewport().width() < self.threshold
+        compact = self.width() < self.threshold
         if compact != self._compact:
             self._compact = compact
             self.splitter.setOrientation(Qt.Vertical if compact else Qt.Horizontal)
+            self.verticalScrollBar().setValue(0)
             self._reset_sizes = True
             QTimer.singleShot(0, self._equalize)
         self.splitter.setMinimumHeight(self.compact_height if compact else self.wide_height)

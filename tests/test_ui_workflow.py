@@ -244,3 +244,69 @@ class UIWorkflowTests(TestCase):
             self.wait_for(lambda: w.btn_copy_fov1.isEnabled() and w.btn_copy_fov2.isEnabled())
             self.assertAlmostEqual(w._raw_finder[1][2].ra.deg, 210)
             self.assertAlmostEqual(w._raw_finder[2][2].ra.deg, 210)
+
+    def test_advanced_rho_profile_and_calibration(self):
+        from planner_ui.calibration import CalibrationDialog, DEFAULTS, TestFrameDialog, load_profile
+        from unittest.mock import MagicMock
+        w = self.window
+        w.workspace.setCurrentIndex(2)
+        e = w._exposure_dialog
+        settings = MagicMock()
+        from PySide6.QtCore import QSettings
+        settings.status.return_value = QSettings.NoError
+        with patch("planner_ui.calibration.QSettings") as constructor:
+            constructor.return_value = settings
+            constructor.NoError = QSettings.NoError
+            d = CalibrationDialog(w, DEFAULTS)
+            d.fields["gain3"].setValue(.42)
+            d.reject()
+            settings.setValue.assert_not_called()
+            d.reset_fields()
+            self.assertEqual(d.fields["gain3"].value(), .375)
+            d.fields["skyr"].setValue(5.)
+            d.accept()
+            settings.value.return_value = settings.setValue.call_args.args[1]
+            e.profile = load_profile()
+            self.assertEqual(e.profile["skyr"], 5)
+        e.etc_ref_mag.setValue(13)
+        e.width_mode.setCurrentIndex(2)
+        e.width_input.setValue(6)
+        cfg, _, _ = e._build_calculation_inputs()
+        self.assertAlmostEqual(cfg.seeing_fwhm_arcsec, 9.72)
+        self.assertAlmostEqual(cfg.bias_adu, 1328)
+        self.assertEqual(cfg.sky_adu_s_pix["r"], 5)
+        e.calculate()
+        self.assertIn("Safety margin", e.detail.text())
+        e.etc_binning.setCurrentIndex(0)
+        self.assertFalse(e._results)
+        cfg, _, _ = e._build_calculation_inputs()
+        self.assertAlmostEqual(cfg.read_noise_e, 11)
+        self.assertIsNone(cfg.sky_adu_s_pix)
+        e.etc_tabs.setCurrentIndex(1)
+        e.etc_profile.setCurrentIndex(1)
+        cfg, _, _ = e._build_calculation_inputs()
+        self.assertEqual(cfg.bias_adu, 0)
+        self.assertIsNone(cfg.sky_adu_s_pix)
+        t = TestFrameDialog(e, DEFAULTS, 3)
+        for field, value in zip(t.inputs, (60, 12000, 1500, 40000)):
+            field.setValue(value)
+        t.estimate()
+        self.assertIn("40,000", t.result.text())
+
+    def test_planned_airmass_uses_selected_epoch(self):
+        w = self.window
+        row = PlanRow("A", "12:00:00", "+20:00:00", vmag="10")
+        w.plan = [row]
+        e = w._exposure_dialog
+        e.refresh_planner_targets(row)
+        e.epoch.setCurrentIndex(1)
+        e.etc_ref_mag.setValue(11.5)
+        e.refresh_planner_targets()
+        self.assertAlmostEqual(e.etc_ref_mag.value(), 11.5)
+        with patch.object(core, "get_observer") as obs:
+            obs.return_value.altaz.return_value.alt.deg = 30
+            _, target, _ = e._build_calculation_inputs()
+            self.assertAlmostEqual(target.airmass, 2)
+            obs.return_value.altaz.return_value.alt.deg = -10
+            with self.assertRaises(ValueError):
+                e._build_calculation_inputs()
