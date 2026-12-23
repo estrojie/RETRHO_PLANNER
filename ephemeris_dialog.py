@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -42,6 +41,8 @@ import astropy.units as u
 
 import ephemeris
 import planner_core as core
+from planner_ui.common import fit_window_to_screen, configure_interactive_widgets, defer_close
+from matplotlib.figure import Figure
 
 
 class EphemerisWorker(QThread):
@@ -177,8 +178,7 @@ class EphemerisDialog(QDialog):
             | Qt.WindowCloseButtonHint
         )
         self.setSizeGripEnabled(True)
-        self.resize(1450, 900)
-        self.setMinimumSize(960, 640)
+        fit_window_to_screen(self, 1450, 900, min_w=680, min_h=480)
 
         self.site = site
         self.planning_date = planning_date
@@ -198,7 +198,8 @@ class EphemerisDialog(QDialog):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
-        workspace = QGridLayout()
+        self._grid_host = QWidget()
+        workspace = QGridLayout(self._grid_host)
         workspace.setContentsMargins(0, 0, 0, 0)
         workspace.setHorizontalSpacing(10)
         workspace.setVerticalSpacing(10)
@@ -206,7 +207,11 @@ class EphemerisDialog(QDialog):
         workspace.setColumnStretch(1, 1)
         workspace.setRowStretch(0, 1)
         workspace.setRowStretch(1, 1)
-        root.addLayout(workspace, 1)
+        root.addWidget(self._grid_host, 1)
+        self._compact_tabs = QTabWidget()
+        root.addWidget(self._compact_tabs, 1)
+        self._compact_tabs.hide()
+        self._workspace_grid = workspace
 
         # Top-left: request/data-entry area.
         setup = QGroupBox("Ephemeris Request")
@@ -299,7 +304,7 @@ class EphemerisDialog(QDialog):
         altitude_layout.addLayout(altitude_tools)
 
         self.canvas = FigureCanvas(self._empty_figure())
-        self.canvas.setMinimumSize(320, 220)
+        self.canvas.setMinimumSize(0, 0)
         altitude_layout.addWidget(self.canvas, 1)
         workspace.addWidget(altitude_box, 0, 1)
 
@@ -369,7 +374,7 @@ class EphemerisDialog(QDialog):
         finder_layout.addLayout(finder_tools)
 
         self.finder_canvas = FigureCanvas(self._empty_finder_figure())
-        self.finder_canvas.setMinimumSize(320, 220)
+        self.finder_canvas.setMinimumSize(0, 0)
         finder_layout.addWidget(self.finder_canvas, 1)
         workspace.addWidget(finder_box, 1, 1)
 
@@ -379,10 +384,42 @@ class EphemerisDialog(QDialog):
         close_btn.clicked.connect(self.close)
         close_row.addWidget(close_btn)
         root.addLayout(close_row)
+        self._panels = [(setup, "Request"), (altitude_box, "Altitude"),
+                        (table_box, "Ephemeris table"), (finder_box, "Finder chart")]
+        self._compact = None
+        configure_interactive_widgets(self)
+        self._reflow()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_panels"):
+            self._reflow()
+
+    def _reflow(self):
+        compact = self.width() < 1120 or self.height() < 760
+        if compact == self._compact:
+            return
+        self._compact = compact
+        if compact:
+            for panel, name in self._panels:
+                self._workspace_grid.removeWidget(panel)
+                self._compact_tabs.addTab(panel, name)
+            self._grid_host.hide()
+            self._compact_tabs.show()
+        else:
+            for index, (panel, _) in enumerate(self._panels):
+                tab_index = self._compact_tabs.indexOf(panel)
+                if tab_index >= 0:
+                    self._compact_tabs.removeTab(tab_index)
+                self._workspace_grid.addWidget(panel, index // 2, index % 2)
+            self._compact_tabs.hide()
+            self._grid_host.show()
+
 
     @staticmethod
     def _empty_finder_figure():
-        fig, ax = plt.subplots(figsize=(7.0, 5.0))
+        fig = Figure(figsize=(7.0, 5.0))
+        ax = fig.subplots()
         ax.text(
             0.5,
             0.5,
@@ -397,7 +434,8 @@ class EphemerisDialog(QDialog):
 
     @staticmethod
     def _empty_figure():
-        fig, ax = plt.subplots(figsize=(8.5, 3.4))
+        fig = Figure(figsize=(8.5, 3.4))
+        ax = fig.subplots()
         ax.text(
             0.5, 0.5,
             "Altitude track will appear after an ephemeris is generated.",
@@ -431,6 +469,14 @@ class EphemerisDialog(QDialog):
             QMessageBox.warning(self, "Invalid Ephemeris Request", str(exc))
             return
 
+        if self._finder_worker is not None and self._finder_worker.isRunning():
+            return
+        self._result = None
+        self.table.setRowCount(0)
+        self._set_plot(self._empty_figure())
+        self._set_finder_plot(self._empty_finder_figure())
+        for control in (self.target_edit, self.type_combo, self.step_spin):
+            control.setEnabled(False)
         self.generate_btn.setEnabled(False)
         self.generate_btn.setText("Querying JPL Horizons…")
         self.export_btn.setEnabled(False)
@@ -451,6 +497,8 @@ class EphemerisDialog(QDialog):
         worker.start()
 
     def _worker_finished(self):
+        for control in (self.target_edit, self.type_combo, self.step_spin):
+            control.setEnabled(True)
         self.generate_btn.setEnabled(True)
         self.generate_btn.setText("Generate Ephemeris")
         worker = self._worker
@@ -477,6 +525,8 @@ class EphemerisDialog(QDialog):
         self.copy_table_btn.setEnabled(True)
         self.copy_altitude_btn.setEnabled(True)
         self._select_default_epoch()
+        if self._compact:
+            self._compact_tabs.setCurrentIndex(2)
 
         windows = ephemeris.altitude_windows(
             frame,
@@ -570,6 +620,10 @@ class EphemerisDialog(QDialog):
         return self._result.iloc[row]
 
     def _on_epoch_selection_changed(self):
+        self.copy_finder_btn.setEnabled(False)
+        self._set_finder_plot(self._empty_finder_figure())
+        if self._finder_worker is not None and self._finder_worker.isRunning():
+            self._finder_worker.requestInterruption()
         row = self._selected_row()
         if row is None:
             self.finder_epoch_label.setText(
@@ -586,7 +640,7 @@ class EphemerisDialog(QDialog):
             f"Finder epoch: {timestamp.strftime('%Y-%m-%d %H:%M %Z')}  |  "
             f"RA {ra}  Dec {dec}  |  Alt {alt}°"
         )
-        self.generate_finder_btn.setEnabled(True)
+        self.generate_finder_btn.setEnabled(self._finder_worker is None)
 
     def generate_finder_chart(self):
         if self._finder_worker is not None and self._finder_worker.isRunning():
@@ -614,6 +668,7 @@ class EphemerisDialog(QDialog):
         epoch_label = timestamp.strftime("%Y-%m-%d %H:%M %Z")
         target = str(row.get("target", "")).strip() or self.target_edit.text().strip()
 
+        self.generate_btn.setEnabled(False)
         self.generate_finder_btn.setEnabled(False)
         self.generate_finder_btn.setText("Loading Finder…")
         self.copy_finder_btn.setEnabled(False)
@@ -644,7 +699,12 @@ class EphemerisDialog(QDialog):
         worker.start()
 
     def _finder_finished(self, figure, survey_label: str, target: str, epoch_label: str):
+        selected = self._selected_row()
+        if selected is None or pd.Timestamp(selected["time_local"]).strftime("%Y-%m-%d %H:%M %Z") != epoch_label or getattr(self, "_closing_after_work", False):
+            return
         self._set_finder_plot(figure)
+        if self._compact:
+            self._compact_tabs.setCurrentIndex(3)
         self.copy_finder_btn.setEnabled(True)
         self.finder_epoch_label.setText(
             f"{target} at {epoch_label} — {survey_label}; "
@@ -661,6 +721,7 @@ class EphemerisDialog(QDialog):
         self._on_epoch_selection_changed()
 
     def _finder_worker_finished(self):
+        self.generate_btn.setEnabled(True)
         self.generate_finder_btn.setEnabled(self._selected_row() is not None)
         self.generate_finder_btn.setText("Generate Finder Chart")
         worker = self._finder_worker
@@ -676,7 +737,7 @@ class EphemerisDialog(QDialog):
             plt.close(self.finder_canvas.figure)
         except Exception:
             pass
-        self.finder_canvas.setParent(None)
+        self.finder_canvas.deleteLater()
         self.finder_canvas = FigureCanvas(figure)
         layout.addWidget(self.finder_canvas, 1)
 
@@ -874,7 +935,8 @@ class EphemerisDialog(QDialog):
         )
 
     def _build_altitude_figure(self, frame, figsize=(8.5, 3.4)):
-        fig, ax = plt.subplots(figsize=figsize)
+        fig = Figure(figsize=figsize)
+        ax = fig.subplots()
         times = pd.DatetimeIndex(frame["time_local"])
         alt = pd.to_numeric(frame["alt_deg"], errors="coerce").to_numpy(dtype=float)
 
@@ -919,7 +981,7 @@ class EphemerisDialog(QDialog):
             plt.close(self.canvas.figure)
         except Exception:
             pass
-        self.canvas.setParent(None)
+        self.canvas.deleteLater()
         self.canvas = FigureCanvas(figure)
         layout.addWidget(self.canvas)
 
@@ -950,18 +1012,7 @@ class EphemerisDialog(QDialog):
         export.to_csv(Path(path), index=False)
         self.status_label.setText(f"Exported ephemeris to {path}")
 
-    @staticmethod
-    def _stop_worker(worker):
-        if worker is None or not worker.isRunning():
-            return
-        worker.requestInterruption()
-        if not worker.wait(1200):
-            worker.terminate()
-            worker.wait(500)
-
     def closeEvent(self, event):
-        self._stop_worker(self._worker)
-        self._stop_worker(self._finder_worker)
-        self._worker = None
-        self._finder_worker = None
+        if defer_close(self, event, [self._worker, self._finder_worker]):
+            return
         event.accept()
