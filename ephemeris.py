@@ -247,6 +247,8 @@ def query_horizons_ephemeris(
         kwargs["id_type"] = str(request.id_type)
 
     obj = horizons_cls(**kwargs)
+    if hasattr(obj, "TIMEOUT"):
+        obj.TIMEOUT = 25
     table = obj.ephemerides(
         quantities=HORIZONS_QUANTITIES,
         extra_precision=True,

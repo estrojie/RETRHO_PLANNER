@@ -11,3 +11,6 @@ release/
 *.dmg
 *.AppImage
 .DS_Store
+
+.pytest_cache/
+.ruff_cache/

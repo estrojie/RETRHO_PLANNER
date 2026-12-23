@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import requests
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 import astropy.units as u
 from astropy.time import Time
@@ -47,61 +48,27 @@ NWS_HEADERS = {
     "Accept": "application/geo+json,application/json",
 }
 
-_custom_simbad = None
-_vizier_client = None
-_skyview_class = None
+from catalog_services import SimbadService, VizierService, sesame_coordinates
 
-
+# Stateless facades; each operation uses an independent bounded HTTP client.
 def _get_simbad():
-    """Create the SIMBAD client only when a catalogue lookup is requested."""
-    global _custom_simbad
-    if _custom_simbad is None:
-        from astroquery.simbad import Simbad
-
-        client = Simbad()
-        try:
-            client.TIMEOUT = 10
-        except Exception:
-            pass
-        try:
-            client.add_votable_fields("V")
-        except Exception:
-            try:
-                client.add_votable_fields("flux(V)")
-            except Exception:
-                pass
-        _custom_simbad = client
-    return _custom_simbad
+    return SimbadService()
 
 
 def _get_vizier_client():
-    """Create the VizieR client only when the finder inspector needs it."""
-    global _vizier_client
-    if _vizier_client is None:
-        from astroquery.vizier import Vizier
-
-        _vizier_client = Vizier(columns=["*"], row_limit=200)
-    return _vizier_client
+    return VizierService()
 
 
 def _get_skyview_class():
-    """Import and compatibility-patch SkyView on first finder-chart request."""
-    global _skyview_class
-    if _skyview_class is None:
-        import inspect
-        from astroquery.skyview import SkyView
+    from astroquery.skyview import SkyView
+    # Create a fresh instance with finite timeouts for both the service form
+    # and the generated image list; do not mutate the library singleton.
+    class BoundedSkyView(type(SkyView)):
+        def _request(self, *args, **kwargs):
+            kwargs.setdefault("timeout", 12)
+            return super()._request(*args, **kwargs)
+    return BoundedSkyView()
 
-        if "grid" not in inspect.signature(SkyView.get_images).parameters:
-            original_get_images = SkyView.get_images
-
-            def _get_images_no_grid(*args, **kwargs):
-                kwargs.pop("grid", None)
-                return original_get_images(*args, **kwargs)
-
-            SkyView.get_images = _get_images_no_grid
-
-        _skyview_class = SkyView
-    return _skyview_class
 
 def _normalize_to_uint8(data: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
     arr = np.asarray(data, dtype=float)
@@ -282,10 +249,10 @@ def get_site_config() -> SiteConfig:
     return _CURRENT_SITE
 
 def _parse_iso_duration_to_seconds(dur: str) -> int:
-    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", dur)
+    m = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", dur)
     if not m:
         return 0
-    return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+    return int(m.group(1) or 0) * 86400 + int(m.group(2) or 0) * 3600 + int(m.group(3) or 0) * 60 + int(m.group(4) or 0)
 
 def _parse_valid_time(valid_time: str):
     try:
@@ -298,6 +265,7 @@ def _parse_valid_time(valid_time: str):
 
 def get_cloud_cover_now_next(lat: float, lon: float, timeout_s: float = 6.0) -> Dict[str, Any]:
     out: Dict[str, Any] = {
+        "cloud_error": "",
         "cloud_now_pct": None, "cloud_now_valid": None,
         "cloud_next_pct": None, "cloud_next_valid": None,
     }
@@ -334,15 +302,15 @@ def get_cloud_cover_now_next(lat: float, lon: float, timeout_s: float = 6.0) -> 
             return out
 
         parsed.sort(key=lambda t: t[0])
-        idx = next((i for i, (s, e, *_) in enumerate(parsed) if s <= now_utc <= e), None)
-        if idx is None:
-            idx = min(range(len(parsed)), key=lambda i: abs((parsed[i][0] - now_utc).total_seconds()))
+        for prefix, instant in (("cloud_now", now_utc), ("cloud_next", now_utc + timedelta(hours=1))):
+            match = next((row for row in parsed if row[0] <= instant < row[1]), None)
+            if match is not None:
+                out[prefix + "_pct"], out[prefix + "_valid"] = match[2], match[3]
+        if out["cloud_now_pct"] is None:
+            out["cloud_error"] = "NWS provided no forecast valid at the current time."
+    except Exception as exc:
+        out["cloud_error"] = f"NWS unavailable: {type(exc).__name__}"
 
-        out["cloud_now_pct"],  out["cloud_now_valid"]  = parsed[idx][2],     parsed[idx][3]
-        if idx + 1 < len(parsed):
-            out["cloud_next_pct"], out["cloud_next_valid"] = parsed[idx+1][2], parsed[idx+1][3]
-    except Exception:
-        pass
     return out
 
 @dataclass
@@ -360,12 +328,17 @@ def _is_number(s: str) -> bool:
         return False
 
 def parse_radec(ra: str, dec: str) -> SkyCoord:
-    ra  = (ra  or "").strip().replace(" ", ":")
-    dec = (dec or "").strip().replace(" ", ":")
+    ra  = re.sub(r"\s+", ":", (ra or "").strip())
+    dec = re.sub(r"\s+", ":", (dec or "").strip())
     if not ra or not dec:
         raise ValueError("RA/Dec required for manual fallback.")
-    ra_unit = u.deg if (_is_number(ra) and 0.0 <= float(ra) <= 360.0) else u.hourangle
-    return SkyCoord(ra, dec, unit=(ra_unit, u.deg), frame="icrs")
+    ra_unit = u.deg if _is_number(ra) else u.hourangle
+    if ra_unit == u.deg and not 0 <= float(ra) < 360:
+        raise ValueError("Decimal RA must be in [0, 360) degrees.")
+    coord = SkyCoord(ra, dec, unit=(ra_unit, u.deg), frame="icrs")
+    if not np.isfinite(coord.ra.deg) or not np.isfinite(coord.dec.deg):
+        raise ValueError("RA and Dec must be finite.")
+    return coord
 
 def lookup_v_magnitude(name: str):
     """Best-effort Johnson V lookup. Never required for planning."""
@@ -373,68 +346,48 @@ def lookup_v_magnitude(name: str):
     if not name:
         return "N/A"
     try:
-        result = _get_simbad().query_object(name)
-        if result is None or len(result) == 0:
-            return "N/A"
-        for col_try in ("V", "FLUX_V", "flux(V)", "flux_V"):
-            if col_try not in result.colnames:
-                continue
-            value = result[col_try][0]
-            try:
-                if np.ma.is_masked(value):
-                    continue
-                value = float(value)
-                if np.isfinite(value):
-                    return value
-            except Exception:
-                continue
+        return _table_vmag(_get_simbad().query_object(name))
     except Exception:
-        pass
+        return "N/A"
+
+
+def _table_vmag(result):
+    if result is not None and len(result):
+        value = _catalog_float(_row_first(result[0], ("V", "v", "FLUX_V", "flux(V)", "flux_V")))
+        if value is not None:
+            return value
     return "N/A"
 
 
-def resolve_target(
-    name: str,
-    ra: str,
-    dec: str,
-    lookup_photometry: bool = False,
-) -> ResolvedTarget:
-    """Resolve a target without unnecessary network access.
-
-    Explicit RA/Dec always win and are parsed locally. Name resolution is used
-    only when coordinates are absent. Optional catalogue photometry is separate
-    so routine planning with known coordinates remains fast and offline-capable.
-    """
-    name = (name or "").strip()
-    ra   = (ra   or "").strip()
-    dec  = (dec  or "").strip()
-
+def resolve_target(name: str, ra: str, dec: str, lookup_photometry: bool = False) -> ResolvedTarget:
+    """Explicit coordinates win; name and photometry share one lookup."""
+    name, ra, dec = (str(value or "").strip() for value in (name, ra, dec))
+    ra = "" if ra in ("—", "-") else ra
+    dec = "" if dec in ("—", "-") else dec
+    if bool(ra) != bool(dec):
+        raise ValueError("Enter both RA and Dec, or leave both blank for name resolution.")
     if ra and dec:
-        coord = parse_radec(ra, dec)
-        return ResolvedTarget(
-            display_name=name if name else "Unnamed Target",
-            coord=coord,
-            vmag=lookup_v_magnitude(name) if lookup_photometry and name else "N/A",
-            method="Manual RA/Dec",
-        )
-
+        return ResolvedTarget(name or "Unnamed Target", parse_radec(ra, dec),
+                              lookup_v_magnitude(name) if lookup_photometry and name else "N/A",
+                              "Manual RA/Dec")
     if not name:
         raise ValueError("Enter a target name or provide both RA and Dec.")
-
     try:
-        coord = SkyCoord.from_name(name)
+        result = _get_simbad().query_object(name)
+        if result is not None and len(result):
+            ra_deg = _catalog_float(_row_first(result[0], ("ra", "RA")))
+            dec_deg = _catalog_float(_row_first(result[0], ("dec", "DEC")))
+            if ra_deg is not None and dec_deg is not None:
+                coord = SkyCoord(ra_deg, dec_deg, unit="deg", frame="icrs")
+                return ResolvedTarget(name, coord, _table_vmag(result) if lookup_photometry else "N/A", "SIMBAD")
+    except Exception:
+        pass
+    try:
+        return ResolvedTarget(name, sesame_coordinates(name), "N/A", "Sesame fallback")
     except Exception as exc:
-        raise ValueError(
-            f"Could not resolve target name {name!r}. "
-            "Check the name/network connection or enter RA/Dec directly."
-        ) from exc
+        raise ValueError(f"Could not resolve {name!r}: {exc}") from exc
 
-    return ResolvedTarget(
-        display_name=name,
-        coord=coord,
-        vmag=lookup_v_magnitude(name) if lookup_photometry else "N/A",
-        method="Name resolver",
-    )
+
 
 def observer_for_site(site: SiteConfig) -> Observer:
     loc = EarthLocation(
@@ -517,6 +470,7 @@ def sky_conditions(
     timeout_s: float = 6.0,
     site: SiteConfig | None = None,
     planning_date: date | None = None,
+    include_weather: bool = True,
 ) -> Dict[str, Any]:
     """Return sky conditions for an immutable site/date snapshot."""
     out = {}
@@ -537,17 +491,14 @@ def sky_conditions(
             name=site_cfg.name,
         )
 
-    out.update(
-        get_cloud_cover_now_next(
-            site_cfg.lat, site_cfg.lon, timeout_s=timeout_s
-        )
-    )
-
     tz = ZoneInfo(site_cfg.timezone)
     anchor = Time(datetime(d.year, d.month, d.day, 20, 0, 0, tzinfo=tz))
 
     try:
-        out["sunset_local"] = obs.sun_set_time(anchor, which="nearest").to_datetime(timezone=obs.timezone)
+        sunset = obs.sun_set_time(anchor, which="nearest")
+        if np.any(sunset.masked):
+            raise ValueError("No sunset near the selected night.")
+        out["sunset_local"] = sunset.to_datetime(timezone=obs.timezone)
     except Exception as exc:
         out["sunset_local"] = None
         out["sunset_error"] = str(exc)
@@ -563,6 +514,9 @@ def sky_conditions(
     except Exception as exc:
         out["moon_illum_frac"] = None
         out["moon_illum_error"] = str(exc)
+
+    if include_weather:
+        out.update(get_cloud_cover_now_next(site_cfg.lat, site_cfg.lon, timeout_s=timeout_s))
 
     return out
 
@@ -612,7 +566,8 @@ def plot_altitudes(
         coords = [c for c, _ in keep]
         names  = [n for _, n in keep]
 
-    fig, ax = plt.subplots(figsize=(12.8, 6.5))
+    fig = Figure(figsize=(12.8, 6.5))
+    ax = fig.subplots()
     ax.set_facecolor("black")
     fig.patch.set_facecolor("black")
 
@@ -638,7 +593,8 @@ def plot_altitudes(
         y   = alt_to_airmass(alt) if y_mode.lower().startswith("air") else alt
         ax.plot(dts, y, "-", label=nm, linewidth=2.0)
 
-    ax.plot(dts, moon_alt, "--", linewidth=1.7, label="Moon (alt)")
+    moon_y = alt_to_airmass(moon_alt) if y_mode.lower().startswith("air") else moon_alt
+    ax.plot(dts, moon_y, "--", linewidth=1.7, label="Moon (airmass)" if y_mode.lower().startswith("air") else "Moon (alt)")
 
     if y_mode.lower().startswith("air"):
         ax.set_ylabel("Airmass (sec z)", color="white")
@@ -666,21 +622,23 @@ def plot_altitudes(
         t.set_color("white")
 
     fig.subplots_adjust(left=0.085, right=0.985, top=0.94, bottom=0.24)
-    plt.close(fig)
     return fig
 
 def _get_skyview_hdu(coord: SkyCoord, fov_arcmin: int, pixels: int, surveys: List[str]):
     for survey in surveys:
         try:
-            hdus = _get_skyview_class().get_images(
+            urls = _get_skyview_class().get_image_list(
                 position = coord,
                 survey   = [survey],
                 height   = fov_arcmin * u.arcmin,
                 width    = fov_arcmin * u.arcmin,
                 pixels   = pixels,
             )
-            if hdus and len(hdus) > 0 and len(hdus[0]) > 0:
-                return survey, hdus[0][0]
+            if urls:
+                response = requests.get(urls[0].replace("http://", "https://", 1), timeout=(5, 20))
+                response.raise_for_status()
+                with fits.open(BytesIO(response.content)) as hdus:
+                    return survey, hdus[0].copy()
         except Exception:
             continue
     return None, None
@@ -743,7 +701,7 @@ def _wcs_coverage_arcmin(data: np.ndarray, wcs: WCS) -> tuple[float, float]:
     except Exception:
         return 0.0, 0.0
 
-def fetch_finder_raw(
+def _fetch_finder_raw_uncached(
     coord:        SkyCoord,
     fov_w_arcmin: int,
     mode:         str,
@@ -800,6 +758,33 @@ def fetch_finder_raw(
         return data, wcs, f"{used} (Pan-STARRS fallback)"
 
     return None, None, ""
+
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
+
+_finder_cache = OrderedDict()
+_finder_cache_lock = Lock()
+
+
+def fetch_finder_raw(coord, fov_w_arcmin, mode, fov_h_arcmin=None, pixels=800):
+    """Cache successful FITS cutouts by exact pointing and requested geometry."""
+    key = (float(coord.icrs.ra.deg), float(coord.icrs.dec.deg), int(fov_w_arcmin),
+           int(fov_h_arcmin if fov_h_arcmin is not None else fov_w_arcmin), str(mode), int(pixels))
+    with _finder_cache_lock:
+        hit = _finder_cache.get(key)
+        if hit and monotonic() - hit[0] < 900:
+            _finder_cache.move_to_end(key)
+            return hit[1]
+    data, wcs, label = _fetch_finder_raw_uncached(coord, fov_w_arcmin, mode, fov_h_arcmin, pixels)
+    if data is not None and wcs is not None:
+        with _finder_cache_lock:
+            _finder_cache[key] = (monotonic(), (data, wcs, label))
+            _finder_cache.move_to_end(key)
+            while len(_finder_cache) > 3:
+                _finder_cache.popitem(last=False)
+    return data, wcs, label
+
 
 def format_finder_cursor(
     wcs: WCS | None,
@@ -925,7 +910,7 @@ def render_finder_figure_from_data(
     fig_w = max(4.0, min(fig_w, 12.0))
     fig_h = max(3.0, min(fig_h, 10.0))
 
-    fig = plt.figure(figsize=(fig_w, fig_h))
+    fig = Figure(figsize=(fig_w, fig_h))
     fig.patch.set_facecolor("black")
     ax  = fig.add_subplot(111, projection=wcs_plot)
     ax.set_facecolor("black")
@@ -973,7 +958,6 @@ def render_finder_figure_from_data(
     ax.format_coord = lambda x, y: format_finder_cursor(wcs_plot, x, y, include_pixel=True)
 
     fig.subplots_adjust(left=0.06, right=0.99, top=0.90, bottom=0.08)
-    plt.close(fig)
     return fig
 
 def _empty_finder_figure(
@@ -984,7 +968,7 @@ def _empty_finder_figure(
 ) -> plt.Figure:
     fov_h   = fov_h_arcmin if fov_h_arcmin is not None else fov_w_arcmin
     fov_str = f"FOV={fov_w_arcmin}×{fov_h}′" if fov_w_arcmin != fov_h else f"FOV={fov_w_arcmin}′"
-    fig = plt.figure(figsize=(7.0, 7.0))
+    fig = Figure(figsize=(7.0, 7.0))
     fig.patch.set_facecolor("black")
     ax = fig.add_subplot(111)
     ax.set_facecolor("black")
@@ -997,7 +981,6 @@ def _empty_finder_figure(
     ax._rho_data_shape   = (1, 1)
     ax._rho_wcs          = None
     ax._rho_display_roll = 0.0
-    plt.close(fig)
     return fig
 
 def finder_figure(
@@ -1186,21 +1169,20 @@ def _enrich_candidate_identifiers(candidate: Dict[str, Any]) -> Dict[str, Any]:
 
 def placeholder_figure(message: str, figsize=(7.8, 4.9)) -> plt.Figure:
     """Dark themed placeholder used before a plot/finder chart exists."""
-    fig = plt.figure(figsize=figsize)
-    fig.patch.set_facecolor("#111318")
+    fig = Figure(figsize=figsize)
+    fig.patch.set_facecolor("#111720")
     ax = fig.add_subplot(111)
-    ax.set_facecolor("#111318")
+    ax.set_facecolor("#111720")
     ax.text(
         0.5, 0.5, str(message),
         ha="center", va="center",
-        color="#9aa4b2", fontsize=11,
+        color="#9aa4b2", fontsize=10, wrap=True,
         transform=ax.transAxes,
     )
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
         spine.set_color("#2f3540")
-    plt.close(fig)
     return fig
 
 
@@ -1306,6 +1288,7 @@ def identify_star_at_coord(
     radius_arcsec = max(1.0, float(radius_arcsec))
     rad = radius_arcsec * u.arcsec
     candidates: List[Dict[str, Any]] = []
+    failures = 0
 
     try:
         tables = _get_vizier_client().query_region(click, radius=rad, catalog="I/355/gaiadr3")
@@ -1325,7 +1308,7 @@ def identify_star_at_coord(
                 if cand is not None:
                     candidates.append(cand)
     except Exception:
-        pass
+        failures += 1
 
     try:
         tables = _get_vizier_client().query_region(click, radius=rad, catalog="I/259/tyc2")
@@ -1353,24 +1336,10 @@ def identify_star_at_coord(
                 if cand is not None:
                     candidates.append(cand)
     except Exception:
-        pass
+        failures += 1
 
     try:
-        simbad_tap = _get_simbad()
-        ra_deg = float(click.ra.deg)
-        dec_deg = float(click.dec.deg)
-        rad_deg = radius_arcsec / 3600.0
-        adql = f"""
-            SELECT TOP 100 main_id, ra, dec, flux_v,
-                DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra_deg}, {dec_deg})) AS dist_deg
-            FROM basic
-            WHERE 1=CONTAINS(
-                POINT('ICRS', ra, dec),
-                CIRCLE('ICRS', {ra_deg}, {dec_deg}, {rad_deg})
-            )
-            ORDER BY dist_deg ASC
-        """
-        table = simbad_tap.query_tap(adql)
+        table = _get_simbad().query_region(click, radius=rad)
         if table is not None:
             for row in table:
                 ra = _catalog_float(_row_first(row, ("ra", "RA")))
@@ -1379,47 +1348,19 @@ def identify_star_at_coord(
                 if ra is None or dec is None or not identifier:
                     continue
                 obj = SkyCoord(ra * u.deg, dec * u.deg, frame="icrs")
-                cand = _make_candidate(
-                    click, obj, identifier, "SIMBAD",
-                    _row_first(row, ("flux_v", "FLUX_V", "V")), "V",
-                )
+                cand = _make_candidate(click, obj, identifier, "SIMBAD",
+                    _row_first(row, ("V", "v", "flux_v")), "V")
                 if cand is not None:
                     candidates.append(cand)
     except Exception:
-        try:
-            simbad_tap = _get_simbad()
-            ra_deg = float(click.ra.deg)
-            dec_deg = float(click.dec.deg)
-            rad_deg = radius_arcsec / 3600.0
-            adql = f"""
-                SELECT TOP 100 main_id, ra, dec,
-                    DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra_deg}, {dec_deg})) AS dist_deg
-                FROM basic
-                WHERE 1=CONTAINS(
-                    POINT('ICRS', ra, dec),
-                    CIRCLE('ICRS', {ra_deg}, {dec_deg}, {rad_deg})
-                )
-                ORDER BY dist_deg ASC
-            """
-            table = simbad_tap.query_tap(adql)
-            if table is not None:
-                for row in table:
-                    ra = _catalog_float(_row_first(row, ("ra", "RA")))
-                    dec = _catalog_float(_row_first(row, ("dec", "DEC")))
-                    identifier = _catalog_text(_row_first(row, ("main_id", "MAIN_ID")))
-                    if ra is None or dec is None or not identifier:
-                        continue
-                    obj = SkyCoord(ra * u.deg, dec * u.deg, frame="icrs")
-                    cand = _make_candidate(click, obj, identifier, "SIMBAD", None, None)
-                    if cand is not None:
-                        candidates.append(cand)
-        except Exception:
-            pass
+        failures += 1
 
     candidates = [c for c in candidates if float(c.get("sep_arcsec", np.inf)) <= radius_arcsec]
     merged = _merge_catalog_candidates(click, candidates, merge_radius_arcsec=3.0)
     if not merged:
-        return {"ok": False, "msg": f"No catalogue object within {radius_arcsec:.0f}\""}
+        if failures == 3:
+            raise RuntimeError("Gaia, Tycho and SIMBAD are unavailable. Try again later.")
+        return {"ok": False, "msg": f"No match in available catalogues within {radius_arcsec:.0f}″", "partial": bool(failures)}
 
     click_aperture = min(radius_arcsec, max(12.0, 0.67 * radius_arcsec))
     close = [c for c in merged if float(c["sep_arcsec"]) <= click_aperture]
@@ -1445,7 +1386,8 @@ def identify_star_at_coord(
         "catalog": best.get("catalog", ""),
         "mag": float(mag) if mag is not None else None,
         "mag_band": band,
-        "vmag": float(mag) if mag is not None else None,
+        "vmag": float(mag) if mag is not None and band == "V" else None,
+        "partial": bool(failures),
         "sep_arcsec": float(best["sep_arcsec"]),
         "coord": best["coord"],
         "aliases": list(best.get("aliases", [])),
@@ -1652,6 +1594,14 @@ class ExposureCalculatorConfig:
     max_narrowband_subexposure_s: float = 900.0
     minimum_practical_exposure_s: float = 0.10
     desired_peak_counts_adu: Optional[float] = 40000.0
+    bias_adu: float = 0.
+    sky_adu_s_pix: Optional[Dict[str, float]] = None
+    peak_multiplier: float = 1.
+
+    def safe_raw_peak(self):
+        capacity = self.full_well_e * self.binning_factor**2 / self.gain_e_per_adu
+        return min(self.adc_max_adu * self.saturation_fraction,
+                   self.bias_adu + capacity * self.saturation_fraction)
 
 
 @dataclass
@@ -1915,6 +1865,12 @@ def calculate_exposure_times(
         raise ValueError("Camera ADC maximum must be positive.")
     if int(config.binning_factor) < 1:
         raise ValueError("Binning factor must be at least 1.")
+    if not 0 <= config.bias_adu < config.safe_raw_peak() or not 0 < config.saturation_fraction <= 1:
+        raise ValueError("Bias must be below the safe detector limit.")
+    if config.desired_peak_counts_adu is not None and not config.desired_peak_counts_adu > config.bias_adu:
+        raise ValueError("Raw peak target must exceed the bias level.")
+    if not 0 < config.peak_multiplier <= 2:
+        raise ValueError("Invalid peak multiplier.")
     if target.peak_line_factor <= 0.0:
         raise ValueError("Peak/mean line-brightness factor must be positive.")
     if (config.desired_peak_counts_adu is not None
@@ -2016,6 +1972,11 @@ def calculate_exposure_times(
             spec.sky_ab_mag_arcsec2, spec.central_nm, spec.width_nm
         )
         sky_rate_e_s_arcsec2 = sky_photons_arcsec2 * collecting_area_m2 * throughput
+        empirical = (config.sky_adu_s_pix or {}).get(name)
+        if empirical is not None:
+            if not np.isfinite(empirical) or empirical < 0:
+                raise ValueError("Invalid detector background rate.")
+            sky_rate_e_s_arcsec2 = empirical * config.gain_e_per_adu / p**2
         sky_rate_e_s = sky_rate_e_s_arcsec2 * aperture_area_arcsec2
         dark_rate_e_s = max(0.0, float(config.dark_current_e_s_pix)) * n_pix
         background_rate_e_s = sky_rate_e_s + dark_rate_e_s
@@ -2069,24 +2030,12 @@ def calculate_exposure_times(
             )
         else:
             peak_rate_e_s = (
-                total_source_e_s * peak_fraction
+                total_source_e_s * min(1., peak_fraction * config.peak_multiplier)
                 + sky_rate_e_s_arcsec2 * p**2
                 + max(0.0, float(config.dark_current_e_s_pix))
             )
-        binning_charge_factor = float(max(1, int(config.binning_factor)) ** 2)
-        usable_well_e = max(
-            1.0,
-            float(config.full_well_e)
-            * binning_charge_factor
-            * float(config.saturation_fraction),
-        )
-        usable_adc_e = max(
-            1.0,
-            float(config.adc_max_adu)
-            * float(config.gain_e_per_adu)
-            * float(config.saturation_fraction),
-        )
-        usable_signal_e = min(usable_well_e, usable_adc_e)
+        safe_peak_adu = config.safe_raw_peak()
+        usable_signal_e = (safe_peak_adu - config.bias_adu) * config.gain_e_per_adu
         saturation_s = (
             usable_signal_e / peak_rate_e_s
             if peak_rate_e_s > 0
@@ -2103,7 +2052,7 @@ def calculate_exposure_times(
             else float(config.desired_peak_counts_adu)
         )
         count_target_s = (
-            desired_counts * gain / peak_rate_e_s
+            (desired_counts - config.bias_adu) * gain / peak_rate_e_s
             if desired_counts is not None and peak_rate_e_s > 0.0
             else float("inf")
         )
@@ -2144,8 +2093,17 @@ def calculate_exposure_times(
             else:
                 suggested_sub_s = total_time_s / suggested_n
 
+        if np.isfinite(suggested_sub_s) and suggested_sub_s < config.minimum_practical_exposure_s:
+            if min(saturation_s, configured_max) < config.minimum_practical_exposure_s:
+                suggested_n = 0
+                suggested_sub_s = total_time_s = float("inf")
+            else:
+                suggested_sub_s = config.minimum_practical_exposure_s
+                suggested_n = _required_exposures_for_snr(
+                    source_rate_e_s, background_rate_e_s, read_variance_e2, suggested_sub_s, target.target_snr)
+                total_time_s = suggested_n * suggested_sub_s
         predicted_peak_counts_adu = (
-            peak_rate_e_s * suggested_sub_s / gain
+            config.bias_adu + peak_rate_e_s * suggested_sub_s / gain
             if np.isfinite(suggested_sub_s) and gain > 0.0
             else float("inf")
         )
@@ -2154,7 +2112,12 @@ def calculate_exposure_times(
             suggested_sub_s, suggested_n,
         )
 
+        background_adu = config.bias_adu + (sky_rate_e_s_arcsec2 * p**2 + config.dark_current_e_s_pix) * suggested_sub_s / gain if suggested_n else float("nan")
         notes: List[str] = []
+        if not suggested_n:
+            notes.append("No feasible sequence within shutter and safety limits")
+        elif count_target_s < config.minimum_practical_exposure_s:
+            notes.append("Shutter minimum exceeds requested peak")
         if is_extended:
             notes.append(
                 f"surface brightness over {aperture_area_arcsec2:.1f} arcsec^2"
@@ -2178,7 +2141,6 @@ def calculate_exposure_times(
             else:
                 notes.append("integrated line flux included")
         if desired_counts is not None:
-            safe_peak_adu = usable_signal_e / gain
             if desired_counts > float(config.adc_max_adu):
                 notes.append("desired counts exceed configured ADC maximum")
             if desired_counts > safe_peak_adu:
@@ -2186,7 +2148,7 @@ def calculate_exposure_times(
             elif count_target_s > configured_max:
                 notes.append("maximum subexposure prevents reaching desired counts")
             elif np.isfinite(count_target_s) and np.isfinite(suggested_sub_s):
-                if suggested_sub_s >= 0.98 * count_target_s:
+                if suggested_n and abs(suggested_sub_s - count_target_s) <= 0.02 * count_target_s:
                     notes.append("subexposure set by peak-count target")
         if saturation_s < float(config.minimum_practical_exposure_s):
             notes.append("saturates below practical shutter time")
@@ -2213,6 +2175,11 @@ def calculate_exposure_times(
             "desired_peak_counts_adu": desired_counts,
             "count_target_time_s": float(count_target_s),
             "predicted_peak_counts_adu": float(predicted_peak_counts_adu),
+            "background_adu": background_adu,
+            "net_peak_adu": predicted_peak_counts_adu - background_adu,
+            "headroom_adu": safe_peak_adu - predicted_peak_counts_adu,
+            "sky_model": "Theoretical" if empirical is None else (
+                "RHO profile" if name in ("g", "r", "i") else "Provisional profile"),
             "achieved_snr": float(achieved_snr),
             "notes": "; ".join(notes),
         })

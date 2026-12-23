@@ -62,9 +62,11 @@ jobs:
 
       - name: Validate source
         shell: pwsh
-        run: python -m compileall -q main.py planner_core.py build_support
+        run: python -m compileall -q main.py planner_core.py catalog_services.py ephemeris.py ephemeris_dialog.py planner_ui build_support
 
       - name: Run regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         shell: pwsh
         run: python -m unittest discover -s tests -v
 
@@ -102,7 +104,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          # macOS 14 hosted runners are no longer available.
+          - runner: macos-15
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -155,9 +158,11 @@ jobs:
 
       - name: Validate source
         shell: bash
-        run: python -m compileall -q main.py planner_core.py build_support
+        run: python -m compileall -q main.py planner_core.py catalog_services.py ephemeris.py ephemeris_dialog.py planner_ui build_support
 
       - name: Run regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         shell: bash
         run: python -m unittest discover -s tests -v
 
@@ -296,7 +301,7 @@ jobs:
 
       - name: Validate source syntax
         shell: bash
-        run: python3 -m compileall -q main.py planner_core.py build_support
+        run: python3 -m compileall -q main.py planner_core.py catalog_services.py ephemeris.py ephemeris_dialog.py planner_ui build_support
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -333,6 +338,8 @@ jobs:
           python -m pip freeze > release/DEPENDENCIES-Linux-x86_64.txt
 
       - name: Run regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         shell: bash
         run: python -m unittest discover -s tests -v
 

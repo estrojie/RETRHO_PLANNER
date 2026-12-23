@@ -10,7 +10,7 @@ import pandas as pd
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 
-from PySide6.QtCore import QThread, Signal, Qt
+from PySide6.QtCore import QThread, Signal, Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QFont, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
-    QGridLayout,
+    QGridLayout, QSplitter,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -42,6 +41,8 @@ import astropy.units as u
 
 import ephemeris
 import planner_core as core
+from planner_ui.common import fit_window_to_screen, configure_interactive_widgets, defer_close, AdaptiveWorkspace
+from matplotlib.figure import Figure
 
 
 class EphemerisWorker(QThread):
@@ -167,18 +168,15 @@ class EphemerisDialog(QDialog):
         finder_roll_deg: float = 0.0,
         finder_flip_horizontal: bool = False,
         finder_flip_vertical: bool = False,
+        embedded: bool = False,
     ):
-        super().__init__(parent)
+        super().__init__(parent, Qt.Widget if embedded else Qt.Dialog)
+        self._embedded = embedded
         self.setWindowTitle("JPL Horizons Ephemeris Generator")
-        self.setWindowFlags(
-            self.windowFlags()
-            | Qt.WindowMinimizeButtonHint
-            | Qt.WindowMaximizeButtonHint
-            | Qt.WindowCloseButtonHint
-        )
-        self.setSizeGripEnabled(True)
-        self.resize(1450, 900)
-        self.setMinimumSize(960, 640)
+        if not embedded:
+            self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+            self.setSizeGripEnabled(True)
+            fit_window_to_screen(self, 1450, 900, min_w=680, min_h=480)
 
         self.site = site
         self.planning_date = planning_date
@@ -193,20 +191,19 @@ class EphemerisDialog(QDialog):
         self._worker = None
         self._finder_worker = None
         self._result = None
+        self._query_revision = 0
+        self._finder_revision = 0
+        self._finder_pending = False
+        self._epoch_key = None
+        self._shutdown = False
+        self._finder_timer = QTimer(self)
+        self._finder_timer.setSingleShot(True)
+        self._finder_timer.setInterval(450)
+        self._finder_timer.timeout.connect(self.generate_finder_chart)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
-
-        workspace = QGridLayout()
-        workspace.setContentsMargins(0, 0, 0, 0)
-        workspace.setHorizontalSpacing(10)
-        workspace.setVerticalSpacing(10)
-        workspace.setColumnStretch(0, 1)
-        workspace.setColumnStretch(1, 1)
-        workspace.setRowStretch(0, 1)
-        workspace.setRowStretch(1, 1)
-        root.addLayout(workspace, 1)
 
         # Top-left: request/data-entry area.
         setup = QGroupBox("Ephemeris Request")
@@ -282,7 +279,6 @@ class EphemerisDialog(QDialog):
         self.status_label.setWordWrap(True)
         setup_layout.addWidget(self.status_label)
         setup_layout.addStretch(1)
-        workspace.addWidget(setup, 0, 0)
 
         # Top-right: altitude plot.
         altitude_box = QGroupBox("Altitude")
@@ -299,9 +295,8 @@ class EphemerisDialog(QDialog):
         altitude_layout.addLayout(altitude_tools)
 
         self.canvas = FigureCanvas(self._empty_figure())
-        self.canvas.setMinimumSize(320, 220)
+        self.canvas.setMinimumSize(0, 0)
         altitude_layout.addWidget(self.canvas, 1)
-        workspace.addWidget(altitude_box, 0, 1)
 
         # Bottom-left: ephemeris table.
         table_box = QGroupBox("Ephemeris Table")
@@ -342,7 +337,6 @@ class EphemerisDialog(QDialog):
             header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         header.setStretchLastSection(False)
         table_layout.addWidget(self.table, 1)
-        workspace.addWidget(table_box, 1, 0)
 
         # Bottom-right: epoch-specific finder chart.
         finder_box = QGroupBox("Finder Chart")
@@ -357,7 +351,7 @@ class EphemerisDialog(QDialog):
         finder_layout.addWidget(self.finder_epoch_label)
 
         finder_tools = QHBoxLayout()
-        self.generate_finder_btn = QPushButton("Generate Finder Chart")
+        self.generate_finder_btn = QPushButton("Refresh finder")
         self.generate_finder_btn.clicked.connect(self.generate_finder_chart)
         self.generate_finder_btn.setEnabled(False)
         self.copy_finder_btn = QPushButton("Copy Finder Chart")
@@ -369,26 +363,85 @@ class EphemerisDialog(QDialog):
         finder_layout.addLayout(finder_tools)
 
         self.finder_canvas = FigureCanvas(self._empty_finder_figure())
-        self.finder_canvas.setMinimumSize(320, 220)
+        self.finder_canvas.setMinimumSize(0, 0)
         finder_layout.addWidget(self.finder_canvas, 1)
-        workspace.addWidget(finder_box, 1, 1)
 
-        close_row = QHBoxLayout()
-        close_row.addStretch(1)
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        close_row.addWidget(close_btn)
-        root.addLayout(close_row)
+        left = QSplitter(Qt.Vertical)
+        right = QSplitter(Qt.Vertical)
+        for splitter, panels in ((left, (setup, table_box)), (right, (altitude_box, finder_box))):
+            splitter.setChildrenCollapsible(False)
+            for panel in panels:
+                splitter.addWidget(panel)
+            splitter.setStretchFactor(0, 1)
+            splitter.setStretchFactor(1, 1)
+        left.setSizes([290, 360])
+        right.setSizes([310, 340])
+        self._workspace = AdaptiveWorkspace(left, right, threshold=1060,
+                                            wide_height=660, compact_height=1320)
+        root.addWidget(self._workspace, 1)
+        if not embedded:
+            close_btn = QPushButton("Close")
+            close_btn.clicked.connect(self.close)
+            root.addWidget(close_btn, alignment=Qt.AlignRight)
+        configure_interactive_widgets(self)
+        if self._embedded:
+            for button in self.findChildren(QPushButton):
+                button.setAutoDefault(False)
+                button.setDefault(False)
+
+    def stop_pending(self):
+        self._shutdown = True
+        self._finder_timer.stop()
+        self._finder_pending = False
+        self._query_revision += 1
+        self._finder_revision += 1
+
+    def update_session(self, site, planning_date, min_alt, max_alt):
+        new = (site, planning_date, float(min_alt), float(max_alt))
+        if new == (self.site, self.planning_date, self.min_alt_deg, self.max_alt_deg):
+            return
+        self.site, self.planning_date, self.min_alt_deg, self.max_alt_deg = new
+        self.site_label.setText(f"{site.name} — {site.lat:.6f}°, {site.lon:.6f}°, {site.height_m:.0f} m")
+        self.date_label.setText(f"{planning_date.isoformat()} 17:00 → {(planning_date + pd.Timedelta(days=1)).isoformat()} 07:00 ({site.timezone})")
+        self._query_revision += 1
+        if self._worker is not None:
+            self._worker.requestInterruption()
+        self._clear_results()
+        self.status_label.setText("Session changed. Generate an ephemeris for the new observing night.")
+
+    def update_finder_settings(self, width, height, mode, roll, flip_h, flip_v):
+        new = (width, height, mode, roll, flip_h, flip_v)
+        if new == (self.finder_fov_w_arcmin, self.finder_fov_h_arcmin, self.finder_mode,
+                   self.finder_roll_deg, self.finder_flip_horizontal, self.finder_flip_vertical):
+            return
+        (self.finder_fov_w_arcmin, self.finder_fov_h_arcmin, self.finder_mode,
+         self.finder_roll_deg, self.finder_flip_horizontal, self.finder_flip_vertical) = new
+        self._on_epoch_selection_changed(force=True)
+
+    def activate_workspace(self):
+        if self._selected_row() is not None and not self.copy_finder_btn.isEnabled() and self._finder_worker is None:
+            self._finder_timer.start()
+
+    def _clear_results(self):
+        self._result = None
+        with QSignalBlocker(self.table):
+            self.table.setRowCount(0)
+        self._set_plot(self._empty_figure())
+        self._on_epoch_selection_changed(force=True)
+        self.export_btn.setEnabled(False)
+        self.copy_table_btn.setEnabled(False)
+        self.copy_altitude_btn.setEnabled(False)
 
     @staticmethod
     def _empty_finder_figure():
-        fig, ax = plt.subplots(figsize=(7.0, 5.0))
+        fig = Figure(figsize=(7.0, 5.0), facecolor="#111720")
+        ax = fig.subplots()
         ax.text(
             0.5,
             0.5,
-            "Select an ephemeris row, then generate a finder chart.",
+            "Select an ephemeris row.",
             ha="center",
-            va="center",
+            va="center", color="#a6b7ca", wrap=True,
             transform=ax.transAxes,
         )
         ax.set_axis_off()
@@ -397,11 +450,12 @@ class EphemerisDialog(QDialog):
 
     @staticmethod
     def _empty_figure():
-        fig, ax = plt.subplots(figsize=(8.5, 3.4))
+        fig = Figure(figsize=(8.5, 3.4), facecolor="#111720")
+        ax = fig.subplots()
         ax.text(
             0.5, 0.5,
-            "Altitude track will appear after an ephemeris is generated.",
-            ha="center", va="center", transform=ax.transAxes,
+            "Generate an ephemeris to view altitude.",
+            ha="center", va="center", color="#a6b7ca", wrap=True, transform=ax.transAxes,
         )
         ax.set_axis_off()
         fig.tight_layout()
@@ -421,7 +475,7 @@ class EphemerisDialog(QDialog):
         )
 
     def generate(self):
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None or self._shutdown:
             return
 
         try:
@@ -431,6 +485,11 @@ class EphemerisDialog(QDialog):
             QMessageBox.warning(self, "Invalid Ephemeris Request", str(exc))
             return
 
+        self._query_revision += 1
+        revision = self._query_revision
+        self._clear_results()
+        for control in (self.target_edit, self.type_combo, self.step_spin):
+            control.setEnabled(False)
         self.generate_btn.setEnabled(False)
         self.generate_btn.setText("Querying JPL Horizons…")
         self.export_btn.setEnabled(False)
@@ -445,12 +504,14 @@ class EphemerisDialog(QDialog):
 
         worker = EphemerisWorker(request)
         self._worker = worker
-        worker.completed.connect(self._query_finished)
-        worker.failed.connect(self._query_failed)
+        worker.completed.connect(lambda frame: self._query_finished(frame) if revision == self._query_revision and not self._shutdown else None)
+        worker.failed.connect(lambda message: self._query_failed(message) if revision == self._query_revision and not self._shutdown else None)
         worker.finished.connect(self._worker_finished)
         worker.start()
 
     def _worker_finished(self):
+        for control in (self.target_edit, self.type_combo, self.step_spin):
+            control.setEnabled(True)
         self.generate_btn.setEnabled(True)
         self.generate_btn.setText("Generate Ephemeris")
         worker = self._worker
@@ -459,24 +520,19 @@ class EphemerisDialog(QDialog):
             worker.deleteLater()
 
     def _query_failed(self, message: str):
-        self.status_label.setText("Horizons query failed.")
-        QMessageBox.warning(
-            self,
-            "JPL Horizons Query Failed",
-            "RHO Planner could not generate this ephemeris.\n\n"
-            f"{message}\n\n"
-            "If the target name is ambiguous, try a numeric designation and "
-            "select the appropriate target type.",
-        )
+        self.status_label.setText(
+            f"Horizons query failed: {message}. Retry or try a numeric designation and target type.")
 
     def _query_finished(self, frame):
         self._result = frame.copy()
-        self._populate_table(frame)
+        with QSignalBlocker(self.table):
+            self._populate_table(frame)
         self._set_plot(self._build_altitude_figure(frame))
         self.export_btn.setEnabled(True)
         self.copy_table_btn.setEnabled(True)
         self.copy_altitude_btn.setEnabled(True)
         self._select_default_epoch()
+        self._on_epoch_selection_changed()
 
         windows = ephemeris.altitude_windows(
             frame,
@@ -565,108 +621,108 @@ class EphemerisDialog(QDialog):
         if self._result is None or self._result.empty:
             return None
         row = self.table.currentRow()
-        if row < 0 or row >= len(self._result):
+        if row < 0 or row >= len(self._result) or not self.table.selectionModel().selectedRows():
             return None
         return self._result.iloc[row]
 
-    def _on_epoch_selection_changed(self):
+    def _on_epoch_selection_changed(self, force=False):
         row = self._selected_row()
+        key = (self._query_revision, self.table.currentRow()) if row is not None else None
+        if key == self._epoch_key and not force:
+            return
+        self._epoch_key = key
+        self._finder_revision += 1
+        self._finder_timer.stop()
+        self._finder_pending = False
+        self.copy_finder_btn.setEnabled(False)
+        self._set_finder_plot(self._empty_finder_figure())
+        if self._finder_worker is not None:
+            self._finder_worker.requestInterruption()
+        if self._result is not None and self.canvas.figure.axes:
+            ax = self.canvas.figure.axes[0]
+            for artist in list(ax.lines):
+                if artist.get_gid() == "selected-epoch":
+                    artist.remove()
+            if row is not None:
+                cursor = ax.axvline(pd.Timestamp(row["time_local"]).to_pydatetime(), color="#82baf7", lw=2, alpha=.85)
+                cursor.set_gid("selected-epoch")
+            self.canvas.draw_idle()
         if row is None:
-            self.finder_epoch_label.setText(
-                "Select an ephemeris row to choose the finder-chart epoch."
-            )
+            self.finder_epoch_label.setText("Select an ephemeris row to choose the finder epoch.")
             self.generate_finder_btn.setEnabled(False)
             return
-
         timestamp = pd.Timestamp(row["time_local"])
-        ra = str(row.get("ra_hms", ""))
-        dec = str(row.get("dec_dms", ""))
+        ra, dec = str(row.get("ra_hms", "")), str(row.get("dec_dms", ""))
         alt = self._display_value("alt_deg", row.get("alt_deg", np.nan))
-        self.finder_epoch_label.setText(
-            f"Finder epoch: {timestamp.strftime('%Y-%m-%d %H:%M %Z')}  |  "
-            f"RA {ra}  Dec {dec}  |  Alt {alt}°"
-        )
-        self.generate_finder_btn.setEnabled(True)
+        self.finder_epoch_label.setText(f"{timestamp:%Y-%m-%d %H:%M %Z} · RA {ra} · Dec {dec} · Alt {alt}°")
+        try:
+            valid = np.isfinite(float(row["ra_deg"])) and np.isfinite(float(row["dec_deg"]))
+        except (ValueError, TypeError, KeyError):
+            valid = False
+        self.generate_finder_btn.setEnabled(bool(valid))
+        if valid and self.isVisible() and not self._shutdown:
+            self._finder_timer.start()
 
     def generate_finder_chart(self):
-        if self._finder_worker is not None and self._finder_worker.isRunning():
+        if self._shutdown:
             return
-
+        self._finder_timer.stop()
         row = self._selected_row()
         if row is None:
-            QMessageBox.information(
-                self,
-                "Select an Epoch",
-                "Select an ephemeris row before generating a finder chart.",
-            )
             return
-
         try:
-            ra_deg = float(row["ra_deg"])
-            dec_deg = float(row["dec_deg"])
+            ra_deg, dec_deg = float(row["ra_deg"]), float(row["dec_deg"])
             if not np.isfinite(ra_deg) or not np.isfinite(dec_deg):
-                raise ValueError("The selected ephemeris row has no usable RA/Dec.")
-        except Exception as exc:
-            QMessageBox.warning(self, "Finder Chart", str(exc))
+                return
+        except (TypeError, ValueError, KeyError):
             return
-
+        self._finder_revision += 1
+        revision = self._finder_revision
+        if self._finder_worker is not None:
+            self._finder_worker.requestInterruption()
+            self._finder_pending = True
+            return
+        self._finder_pending = False
         timestamp = pd.Timestamp(row["time_local"])
         epoch_label = timestamp.strftime("%Y-%m-%d %H:%M %Z")
         target = str(row.get("target", "")).strip() or self.target_edit.text().strip()
-
-        self.generate_finder_btn.setEnabled(False)
-        self.generate_finder_btn.setText("Loading Finder…")
+        self.generate_finder_btn.setText("Loading finder…")
         self.copy_finder_btn.setEnabled(False)
-        self.finder_epoch_label.setText(
-            f"Loading {self.finder_mode} finder for {target} at {epoch_label}…"
-        )
-
+        self.finder_epoch_label.setText(f"Loading {self.finder_mode} finder for {target} at {epoch_label}…")
         worker = EphemerisFinderWorker(
-            target_name=target,
-            epoch_label=epoch_label,
-            ra_deg=ra_deg,
-            dec_deg=dec_deg,
-            fov_w_arcmin=self.finder_fov_w_arcmin,
-            fov_h_arcmin=self.finder_fov_h_arcmin,
-            mode=self.finder_mode,
-            roll_deg=self.finder_roll_deg,
-            flip_horizontal=self.finder_flip_horizontal,
-            flip_vertical=self.finder_flip_vertical,
-        )
+            target_name=target, epoch_label=epoch_label,
+            ra_deg=ra_deg, dec_deg=dec_deg,
+            fov_w_arcmin=self.finder_fov_w_arcmin, fov_h_arcmin=self.finder_fov_h_arcmin,
+            mode=self.finder_mode, roll_deg=self.finder_roll_deg,
+            flip_horizontal=self.finder_flip_horizontal, flip_vertical=self.finder_flip_vertical)
         self._finder_worker = worker
-        worker.completed.connect(
-            lambda fig, survey: self._finder_finished(
-                fig, survey, target, epoch_label
-            )
-        )
-        worker.failed.connect(self._finder_failed)
+        worker.completed.connect(lambda fig, survey: self._finder_finished(fig, survey, target, epoch_label)
+                                 if revision == self._finder_revision and not self._shutdown else None)
+        worker.failed.connect(lambda message: self._finder_failed(message)
+                              if revision == self._finder_revision and not self._shutdown else None)
         worker.finished.connect(self._finder_worker_finished)
         worker.start()
 
     def _finder_finished(self, figure, survey_label: str, target: str, epoch_label: str):
+        if self._shutdown:
+            return
         self._set_finder_plot(figure)
         self.copy_finder_btn.setEnabled(True)
-        self.finder_epoch_label.setText(
-            f"{target} at {epoch_label} — {survey_label}; "
-            f"FOV {self.finder_fov_w_arcmin}′ × {self.finder_fov_h_arcmin}′"
-        )
+        self.finder_epoch_label.setText(f"{target} at {epoch_label} — {survey_label}; FOV {self.finder_fov_w_arcmin}′ × {self.finder_fov_h_arcmin}′")
 
     def _finder_failed(self, message: str):
-        QMessageBox.warning(
-            self,
-            "Finder Chart Failed",
-            "RHO Planner could not generate the finder chart.\n\n"
-            f"{message}",
-        )
-        self._on_epoch_selection_changed()
+        self.finder_epoch_label.setText(f"Finder unavailable: {message}. Refresh to retry.")
+        self.copy_finder_btn.setEnabled(False)
+        self._set_finder_plot(self._empty_finder_figure())
 
     def _finder_worker_finished(self):
-        self.generate_finder_btn.setEnabled(self._selected_row() is not None)
-        self.generate_finder_btn.setText("Generate Finder Chart")
         worker = self._finder_worker
         self._finder_worker = None
         if worker is not None:
             worker.deleteLater()
+        self.generate_finder_btn.setText("Refresh finder")
+        if self._finder_pending and not self._shutdown:
+            self.generate_finder_chart()
 
     def _set_finder_plot(self, figure):
         parent = self.finder_canvas.parentWidget()
@@ -676,8 +732,9 @@ class EphemerisDialog(QDialog):
             plt.close(self.finder_canvas.figure)
         except Exception:
             pass
-        self.finder_canvas.setParent(None)
+        self.finder_canvas.deleteLater()
         self.finder_canvas = FigureCanvas(figure)
+        self.finder_canvas.setMinimumSize(0, 0)
         layout.addWidget(self.finder_canvas, 1)
 
     def _copy_figure(
@@ -874,11 +931,20 @@ class EphemerisDialog(QDialog):
         )
 
     def _build_altitude_figure(self, frame, figsize=(8.5, 3.4)):
-        fig, ax = plt.subplots(figsize=figsize)
+        fig = Figure(figsize=figsize)
+        ax = fig.subplots()
+        fig.patch.set_facecolor("#111720")
+        ax.set_facecolor("#111720")
+        ax.tick_params(colors="#c4d2e1")
+        for spine in ax.spines.values():
+            spine.set_color("#64758a")
+        ax.xaxis.label.set_color("#c4d2e1")
+        ax.yaxis.label.set_color("#c4d2e1")
+        ax.title.set_color("#e0eaf6")
         times = pd.DatetimeIndex(frame["time_local"])
         alt = pd.to_numeric(frame["alt_deg"], errors="coerce").to_numpy(dtype=float)
 
-        ax.plot(times.to_pydatetime(), alt, linewidth=2)
+        ax.plot(times.to_pydatetime(), alt, linewidth=2, color="#82baf7")
         ax.axhline(
             self.min_alt_deg,
             linestyle="--",
@@ -906,7 +972,7 @@ class EphemerisDialog(QDialog):
             mdates.DateFormatter("%H:%M", tz=ZoneInfo(self.site.timezone))
         )
         ax.grid(True, alpha=0.25)
-        ax.legend(loc="best")
+        ax.legend(loc="best", facecolor="#18212d", labelcolor="#e0eaf6")
         fig.autofmt_xdate(rotation=0)
         fig.tight_layout()
         return fig
@@ -919,8 +985,9 @@ class EphemerisDialog(QDialog):
             plt.close(self.canvas.figure)
         except Exception:
             pass
-        self.canvas.setParent(None)
+        self.canvas.deleteLater()
         self.canvas = FigureCanvas(figure)
+        self.canvas.setMinimumSize(0, 0)
         layout.addWidget(self.canvas)
 
     def export_csv(self):
@@ -950,18 +1017,12 @@ class EphemerisDialog(QDialog):
         export.to_csv(Path(path), index=False)
         self.status_label.setText(f"Exported ephemeris to {path}")
 
-    @staticmethod
-    def _stop_worker(worker):
-        if worker is None or not worker.isRunning():
-            return
-        worker.requestInterruption()
-        if not worker.wait(1200):
-            worker.terminate()
-            worker.wait(500)
+    def reject(self):
+        if not self._embedded:
+            super().reject()
 
     def closeEvent(self, event):
-        self._stop_worker(self._worker)
-        self._stop_worker(self._finder_worker)
-        self._worker = None
-        self._finder_worker = None
+        self.stop_pending()
+        if defer_close(self, event, [self._worker, self._finder_worker]):
+            return
         event.accept()
